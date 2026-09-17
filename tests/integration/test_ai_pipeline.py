@@ -22,7 +22,6 @@ from app.models import (
     Chat,
     ChatMemory,
     KbDocument,
-    KbFaq,
     MediaJob,
     Message,
     SystemEvent,
@@ -30,7 +29,7 @@ from app.models import (
     WhatsappInstance,
 )
 from app.models.enums import (
-    AnswerStatus,
+    AnswerSource,
     AttentionReason,
     BudgetScope,
     CallType,
@@ -48,7 +47,6 @@ from app.services import app_settings
 from app.services.agent import activate_version, create_version
 from app.services.app_settings import set_setting
 from app.services.generation import GenerationDeps, safety_net_text
-from app.services.kb_faq import build_pattern
 from app.services.kb_indexing import index_document
 from app.services.pricing import seed_default_prices
 from app.worker.pipeline import AiPipeline, reply_outbound_id
@@ -245,7 +243,13 @@ async def test_happy_path_full_bookkeeping(env) -> None:
     # 1000 input * $0.20/1M + 50 output * $1.20/1M
     expected_cost = Decimal("0.00026000")
     assert chat.total_cost_usd == expected_cost
-    assert {c.call_type for c in calls} == {CallType.CHAT, CallType.EMBEDDING}
+    # Three kinds now: the section choice, the answer, and the query
+    # embedding the fallback vector search paid for.
+    assert {c.call_type for c in calls} == {
+        CallType.ROUTING,
+        CallType.CHAT,
+        CallType.EMBEDDING,
+    }
     chat_call = next(c for c in calls if c.call_type is CallType.CHAT)
     assert chat_call.cost_usd == expected_cost
     assert chat_call.cost_kzt == Decimal("0.1300")  # frozen at rate 500
@@ -489,32 +493,80 @@ async def test_spam_repeats_are_ignored(env) -> None:
 # --------------------------- free answers -------------------------------
 
 
-async def test_faq_hit_answers_without_model_or_budget(env) -> None:
+async def test_a_catalogue_entry_answers_without_any_vector_search(env) -> None:
+    """The «Вопрос — ответ» path end to end.
+
+    The model is shown a catalogue of names, picks one, and the whole
+    entry is handed to the answer call. Nothing is embedded: skipping
+    the vector search is most of what pays for the routing call, and an
+    embedding row here would mean the section filter leaked.
+    """
     maker = env["maker"]
     async with maker() as db, db.begin():
-        faq = KbFaq(
-            normalized_key="address",
-            answer_ru="Адрес: улица Коперника 130.",
-            answer_ru_status=AnswerStatus.APPROVED,
-            is_active=True,
+        db.add(
+            KbDocument(
+                title="Адрес и как добраться",
+                search_name="Address and directions",
+                section=KbDocument.SECTION_QA,
+                language=KbLanguage.RU,
+                source_type=SourceType.MANUAL_TEXT,
+                status=DocStatus.ACTIVE,
+                body="Адрес: улица Коперника 130.",
+                index_state="not_indexed",
+            )
         )
-        db.add(faq)
-        await db.flush()
-        db.add(build_pattern(faq.id, KbLanguage.RU, "какой у вас адрес"))
-        db.add(build_pattern(faq.id, KbLanguage.KK, "мекенжайыңыз қандай"))
+    env["chat_provider"].routing_script = [make_result("1", input_tokens=120, output_tokens=2)]
+    env["chat_provider"].script = [make_result("Мы на улице Коперника 130.", input_tokens=300)]
     chat_id = await make_chat(maker, env["instance_pk"])
-    msg_id = await add_queued(maker, chat_id, "Какой у вас адрес?")
+    msg_id = await add_queued(maker, chat_id, "как до вас добраться")
 
     await env["pipeline"].run_once()
 
     reply = await get_reply(maker, chat_id)
     assert reply is not None
-    assert reply.body == "Адрес: улица Коперника 130."
+    assert reply.body == "Мы на улице Коперника 130."
     assert (await get_message(maker, msg_id)).state is MsgState.ANSWERED
-    assert env["chat_provider"].requests == []
+    # Reported apart from a vector-search answer, so the owner can see
+    # how often the catalogue alone was enough.
+    assert reply.answer_source is AnswerSource.QA
+    # The body of the chosen entry reached the model…
+    forwarded = env["chat_provider"].requests[0]
+    assert "Коперника 130" in forwarded.messages[0]["content"]
+    # …and the English name rode along in the catalogue we showed it.
+    assert (
+        "Address and directions" in env["chat_provider"].routing_requests[0].messages[0]["content"]
+    )
     async with maker() as db:
-        ledgers = (await db.execute(select(BudgetLedger))).scalars().all()
-    assert ledgers == []  # FAQ never touches the budget
+        calls = (await db.execute(select(AiCall).order_by(AiCall.id))).scalars().all()
+    assert [c.call_type for c in calls] == [CallType.ROUTING, CallType.CHAT]
+    assert CallType.EMBEDDING not in {c.call_type for c in calls}
+
+
+async def test_a_greeting_is_answered_rather_than_handed_to_a_manager(env) -> None:
+    """«Здравствуйте» belongs to no section.
+
+    Treating that like a question we have no answer for would put every
+    greeting on a manager's desk — the free FAQ used to absorb them and
+    no longer exists. The router says ОБЩЕЕ, the answer is composed
+    with no reference data, and nothing is embedded.
+    """
+    maker = env["maker"]
+    env["chat_provider"].routing_script = [make_result("ОБЩЕЕ", input_tokens=90, output_tokens=2)]
+    env["chat_provider"].script = [make_result("Здравствуйте! Чем помочь?", input_tokens=200)]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id, "Здравствуйте")
+
+    await env["pipeline"].run_once()
+
+    reply = await get_reply(maker, chat_id)
+    assert reply is not None
+    assert reply.body == "Здравствуйте! Чем помочь?"
+    async with maker() as db:
+        chat = await db.get(Chat, chat_id)
+        calls = (await db.execute(select(AiCall))).scalars().all()
+    assert chat is not None
+    assert not chat.needs_attention
+    assert CallType.EMBEDDING not in {c.call_type for c in calls}
 
 
 async def test_injection_is_refused_without_forwarding_the_attack(env) -> None:
@@ -1032,3 +1084,144 @@ async def test_paid_but_empty_answer_is_still_accounted(env) -> None:
     assert failed[0].cost_usd > 0  # the money that actually left
     assert day.spent_usd >= failed[0].cost_usd
     assert day.reserved_usd == 0  # settled, not left hanging
+
+
+# --------------------------- number barrier -----------------------------
+
+
+async def test_an_invented_price_is_rewritten_once(env) -> None:
+    """The barrier's whole purpose: a figure that is not in our data
+    never reaches the customer.
+
+    One rewrite, and the retry needs its OWN pre-payment barrier key —
+    sharing `{correlation}:main` would make it claim a key that is
+    already held and report «уже оплачено» without a tenge spent.
+    """
+    maker = env["maker"]
+    env["chat_provider"].script = [
+        make_result("Абонемент стоит 12345 тенге.", input_tokens=900),
+        make_result("Абонемент стоит 9000 тенге в месяц.", input_tokens=950),
+    ]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id)
+
+    await env["pipeline"].run_once()
+
+    reply = await get_reply(maker, chat_id)
+    assert reply is not None
+    assert reply.body == "Абонемент стоит 9000 тенге в месяц."
+    assert "12345" not in reply.body
+    # The correction named the offending figure and kept the language.
+    retry = env["chat_provider"].requests[-1]
+    assert "12345" in retry.messages[-1]["content"]
+    assert "Язык ответа: ru" in retry.messages[-1]["content"]
+    async with maker() as db:
+        chat = await db.get(Chat, chat_id)
+        calls = (
+            (await db.execute(select(AiCall).where(AiCall.call_type == CallType.CHAT)))
+            .scalars()
+            .all()
+        )
+    # Two answer calls, two distinct barriers, both paid for and booked.
+    assert len({c.barrier_key for c in calls}) == 2
+    assert chat is not None
+    assert not chat.needs_attention
+
+
+async def test_a_second_invented_price_goes_to_a_human_not_a_third_call(env) -> None:
+    """A model that invents twice will invent a third time. The dialogue
+    goes to a person and the customer gets the honest safety net rather
+    than a price nobody at the desk has heard of."""
+    maker = env["maker"]
+    env["chat_provider"].script = [
+        make_result("Абонемент стоит 12345 тенге.", input_tokens=900),
+        make_result("Точнее, 54321 тенге.", input_tokens=950),
+    ]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id)
+
+    await env["pipeline"].run_once()
+
+    reply = await get_reply(maker, chat_id)
+    assert reply is not None
+    assert reply.body == safety_net_text(KbLanguage.RU)
+    assert "54321" not in reply.body
+    async with maker() as db:
+        chat = await db.get(Chat, chat_id)
+    assert chat is not None
+    assert chat.needs_attention  # a person has to answer this one
+
+
+async def test_correct_prices_are_never_rewritten(env) -> None:
+    """The barrier must be invisible when the model behaves: a false
+    positive buys a second call and then hands off a correct answer."""
+    maker = env["maker"]
+    env["chat_provider"].script = [make_result(ANSWER, input_tokens=900)]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id)
+
+    await env["pipeline"].run_once()
+
+    reply = await get_reply(maker, chat_id)
+    assert reply is not None
+    assert reply.body == ANSWER
+    assert len(env["chat_provider"].requests) == 1  # no rewrite was bought
+
+
+async def test_a_dead_chat_provider_opens_the_breaker_from_the_routing_call(env) -> None:
+    """The routing call is now the FIRST chat call of a message.
+
+    With the whole knowledge base in «Вопрос — ответ» the vector search
+    behind it finds nothing, so a dead chat endpoint never reaches the
+    answer call where failures used to be counted. Unreported, the
+    breaker would stay shut forever: every process healthy, every
+    customer handed to a manager, and no alert to the owner.
+    """
+    maker = env["maker"]
+    async with maker() as db, db.begin():
+        await set_setting(db, app_settings.CIRCUIT_BREAKER_FAILURES, 1)
+    env["chat_provider"].routing_script = [ChatError("chat_failed:503", retryable=True)]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id)
+
+    await env["pipeline"].run_once()
+
+    async with maker() as db:
+        events = (
+            (
+                await db.execute(
+                    select(SystemEvent).where(SystemEvent.event == "circuit_breaker_opened")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert events, "мёртвый провайдер обязан открыть предохранитель"
+    assert events[0].detail["reason"] == "routing"
+
+
+async def test_a_failed_routing_call_leaves_no_started_row_behind(env) -> None:
+    """The barrier row it claimed has to be closed.
+
+    Left as `started` it holds `{correlation}:route` forever, and the
+    money — if the failure was billed — is recorded against the wrong
+    call type, landing in «Ответы» and inflating the price of an answer.
+    """
+    maker = env["maker"]
+    env["chat_provider"].routing_script = [
+        ChatError("chat_failed:empty", retryable=False, usage=ChatUsage(input_tokens=400))
+    ]
+    chat_id = await make_chat(maker, env["instance_pk"])
+    await add_queued(maker, chat_id)
+
+    await env["pipeline"].run_once()
+
+    async with maker() as db:
+        routing = (
+            (await db.execute(select(AiCall).where(AiCall.call_type == CallType.ROUTING)))
+            .scalars()
+            .all()
+        )
+    assert len(routing) == 1, "одна маршрутизация — одна строка"
+    assert routing[0].status == "error"
+    assert routing[0].cost_usd > 0  # оплаченный пустой ответ учтён

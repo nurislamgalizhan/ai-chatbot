@@ -64,10 +64,17 @@ async def test_offline_eval_passes_every_case(eval_env) -> None:
     json.dumps(report.to_dict(), default=str)  # serialisable
 
 
-async def test_kazakh_question_without_approved_translation(eval_env) -> None:
-    """Owner decision: no approved kk answer -> the model answers in
-    Kazakh; the Russian FAQ text is never substituted; the miss is
-    recorded for the translation analytics."""
+async def test_kazakh_question_is_never_answered_with_the_russian_entry(eval_env) -> None:
+    """Owner decision §4.6 is about LANGUAGE, and it survives the move
+    to «Вопрос — ответ».
+
+    What changed: there are no per-language approved answers any more,
+    so there is no «pattern matched but this language has no approved
+    text» event and no `kb_faq_misses` row to count. The model composes
+    in the customer's language from the Russian body instead. What did
+    NOT change, and is what the decision actually protects: a Kazakh
+    question never receives the Russian text of the entry.
+    """
     suite: EvalSuite = eval_env["suite"]
     case = next(c for c in suite.cases if c.id == "faq-kk-address-no-approved-kk")
     only = suite.model_copy(update={"cases": [case]})
@@ -77,7 +84,6 @@ async def test_kazakh_question_without_approved_translation(eval_env) -> None:
     result = report.results[0]
     assert result.passed, result.failures
     assert result.observed.answer_language == "kk"
-    assert result.observed.faq_miss is True
     assert RU_FAQ_ADDRESS not in (result.observed.text or "")
     # The language reached the model explicitly, not by luck.
     request = eval_env["oracle"].requests[-1]

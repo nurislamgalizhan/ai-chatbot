@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LimitsSettings(BaseModel):
@@ -16,6 +17,10 @@ class LimitsSettings(BaseModel):
     # `password_hash` smuggled in here is rejected, not dropped.
     model_config = ConfigDict(extra="forbid")
 
+    #: IANA name. Used ONLY to tell the model what «сегодня» and
+    #: «завтра» mean — budget days and the reports stay on UTC, so
+    #: changing it can never move a spending limit.
+    organization_timezone: str = Field(min_length=1, max_length=64)
     max_input_tokens: int = Field(ge=1_000, le=50_000)
     max_output_tokens: int = Field(ge=50, le=2_000)
     max_ai_calls_per_message: int = Field(ge=1, le=5)
@@ -64,6 +69,22 @@ class LimitsSettings(BaseModel):
     link_preview_enabled: bool
     quote_customer_message: bool
     provider_queue_alert_depth: int = Field(ge=1, le=10_000)
+
+    @field_validator("organization_timezone")
+    @classmethod
+    def _timezone_must_exist(cls, value: str) -> str:
+        """Reject an unknown zone here rather than five hours later.
+
+        `in_timezone` falls back to UTC with a log line if the name
+        cannot be resolved — good for keeping the bot answering, useless
+        for telling the owner he mistyped. This is where he finds out.
+        """
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            msg = f"неизвестный часовой пояс «{value}» (нужно имя вида Asia/Almaty)"
+            raise ValueError(msg) from exc
+        return value
 
     @model_validator(mode="after")
     def _debounce_fits_the_stale_window(self) -> LimitsSettings:

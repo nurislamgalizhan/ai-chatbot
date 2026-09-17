@@ -33,7 +33,11 @@ _DEDUP_JACCARD = 0.8
 
 @dataclass(frozen=True)
 class RetrievedChunk:
-    chunk_id: int
+    #: None for a «Вопрос — ответ» entry: it is handed over whole
+    #: and has no chunk row to point at. Only real chunk ids reach
+    #: `ai_calls.rag_chunk_ids`, which the panel resolves against
+    #: `kb_chunks`.
+    chunk_id: int | None
     document_id: int
     title: str
     content: str
@@ -78,6 +82,11 @@ async def search_chunks(
             KbDocument.status == DocStatus.ACTIVE,
             KbDocument.is_searchable.is_(True),
             KbDocument.deleted_at.is_(None),
+            # «Вопрос — ответ» is chosen by name, never by similarity.
+            # Without this an entry that still has chunks from before
+            # it was moved would be served twice: once whole from the
+            # catalogue and once in fragments from here.
+            KbDocument.section == KbDocument.SECTION_DOCUMENT,
             or_(KbDocument.valid_until.is_(None), KbDocument.valid_until > now),
         )
         # Over-fetch so dedup cannot starve the result below top_k.

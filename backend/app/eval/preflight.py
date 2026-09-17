@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -20,19 +20,20 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.ai.context_builder import in_timezone
 from app.models import (
     AdminUser,
     AgentInstruction,
     FxRate,
     KbDocument,
-    KbFaq,
     ModelPrice,
     SystemEvent,
     WhatsappInstance,
 )
-from app.models.enums import AnswerStatus, DocStatus, PriceUnit
+from app.models.enums import DocStatus, PriceUnit
 from app.services import app_settings
 from app.services.app_settings import get_setting
+from app.services.kb_routing import CATALOGUE_SOFT_LIMIT, MAX_CATALOGUE_ENTRIES
 from app.services.monitoring import BACKUP_EVENT
 
 if TYPE_CHECKING:
@@ -179,53 +180,108 @@ async def _check_instruction(db: AsyncSession, report: PreflightReport) -> None:
 
 
 async def _check_knowledge(db: AsyncSession, report: PreflightReport) -> None:
+    """The two sections, checked for what actually stops each working.
+
+    «Вопрос — ответ» is chosen by name from a catalogue, so what
+    matters is how many entries are ACTIVE (an empty catalogue silently
+    sends every question to vector search) and whether the catalogue
+    has outgrown the size where the choice stays reliable.
+    «Документы» are found by vector search, so what matters is whether
+    they were learned.
+    """
     rows = (
         await db.execute(
             select(
-                KbDocument.status, KbDocument.is_searchable, KbDocument.index_state, func.count()
+                KbDocument.section,
+                KbDocument.status,
+                KbDocument.index_state,
+                func.count(),
             )
             .where(KbDocument.deleted_at.is_(None))
-            .group_by(KbDocument.status, KbDocument.is_searchable, KbDocument.index_state)
+            .group_by(KbDocument.section, KbDocument.status, KbDocument.index_state)
         )
     ).all()
-    total = sum(int(n) for *_, n in rows)
-    indexed = sum(int(n) for status, searchable, state, n in rows if state == "indexed")
-    pending = sum(int(n) for *_, state, n in rows if state == "pending")
-    failed = sum(int(n) for *_, state, n in rows if state == "failed")
-    drafts = sum(int(n) for status, *_, n in rows if status is DocStatus.DRAFT)
-    if total == 0:
-        report.add("Справка для бота", "warn", "документов нет — бот сможет отвечать только по FAQ")
-    elif indexed == 0:
-        report.add(
-            "Справка для бота",
-            "warn",
-            f"документов {total}, черновиков {drafts}, ни один не выучен — "
-            "активируйте документы в «Базе знаний»",
-        )
-    else:
-        report.add(
-            "Справка для бота",
-            "ok" if not failed else "warn",
-            f"выучено {indexed} из {total}, черновиков {drafts}, в очереди {pending}, "
-            f"с ошибкой {failed}",
-        )
-    faqs = (await db.execute(select(KbFaq).where(KbFaq.is_active.is_(True)))).scalars().all()
-    if not faqs:
+
+    qa_active = sum(int(n) for sec, st, _, n in rows if sec == "qa" and st is DocStatus.ACTIVE)
+    qa_total = sum(int(n) for sec, *_, n in rows if sec == "qa")
+    # The catalogue is what the model actually sees: «Вопрос — ответ»
+    # plus every learned document. Checking only the qa half would
+    # report «ok» while the list is already being truncated.
+    catalogue = qa_active + sum(
+        int(n)
+        for sec, st, state, n in rows
+        if sec == "document" and st is DocStatus.ACTIVE and state == "indexed"
+    )
+    if qa_active == 0:
         report.add(
             "Вопрос — ответ",
             "warn",
-            "нет активных записей — частые вопросы пойдут в модель за деньги",
+            f"нет включённых записей (всего {qa_total}) — бот не сможет выбрать раздел "
+            "и будет искать по «Документам»",
+        )
+    elif catalogue > MAX_CATALOGUE_ENTRIES:
+        report.add(
+            "Вопрос — ответ",
+            "warn",
+            f"включено {qa_active} записей, всего в каталоге {catalogue} — "
+            f"бот видит только первые {MAX_CATALOGUE_ENTRIES}, остальные для него "
+            "не существуют; выключите лишние или объедините",
+        )
+    elif catalogue > CATALOGUE_SOFT_LIMIT:
+        report.add(
+            "Вопрос — ответ",
+            "warn",
+            f"в каталоге {catalogue} записей — больше {CATALOGUE_SOFT_LIMIT}; "
+            "каждый ответ бота дорожает, а выбор раздела становится менее точным",
         )
     else:
-        no_kk = sum(1 for f in faqs if f.answer_kk_status is not AnswerStatus.APPROVED)
-        no_en = sum(1 for f in faqs if f.answer_en_status is not AnswerStatus.APPROVED)
-        detail = f"активных записей {len(faqs)}"
-        if no_kk or no_en:
-            detail += (
-                f"; без утверждённого казахского {no_kk}, английского {no_en} — "
-                "клиенты на этих языках получат ответ модели, не FAQ"
-            )
-        report.add("Вопрос — ответ", "ok" if not no_kk else "warn", detail)
+        report.add(
+            "Вопрос — ответ", "ok", f"включено {qa_active} из {qa_total} (каталог {catalogue})"
+        )
+
+    docs = [r for r in rows if r[0] == "document"]
+    total = sum(int(n) for *_, n in docs)
+    indexed = sum(int(n) for _, _, state, n in docs if state == "indexed")
+    failed = sum(int(n) for _, _, state, n in docs if state == "failed")
+    drafts = sum(int(n) for _, st, _, n in docs if st is DocStatus.DRAFT)
+    if total == 0:
+        report.add("Документы", "ok", "больших документов нет — это нормально")
+    elif indexed == 0:
+        report.add(
+            "Документы",
+            "warn",
+            f"документов {total}, черновиков {drafts}, ни один не выучен — "
+            "включите их в «Базе знаний»",
+        )
+    else:
+        report.add(
+            "Документы",
+            "ok" if not failed else "warn",
+            f"выучено {indexed} из {total}, черновиков {drafts}, с ошибкой {failed}",
+        )
+
+
+async def _check_clock(db: AsyncSession, report: PreflightReport) -> None:
+    """The bot must know what «сегодня» means.
+
+    `in_timezone` falls back to UTC with a log line when the zone
+    cannot be resolved — which keeps the bot answering but makes it
+    name yesterday's date for five hours out of every twenty-four.
+    A container built without tzdata fails exactly this way, and
+    nothing else would tell the owner.
+    """
+    name = str(await get_setting(db, app_settings.ORGANIZATION_TIMEZONE) or "UTC")
+    moment = datetime.now(UTC)
+    local = in_timezone(moment, name)
+    if local.utcoffset() == timedelta(0) and name != "UTC":
+        report.add(
+            "Часовой пояс",
+            "fail",
+            f"«{name}» не распознан — бот будет называть время по UTC. "
+            "Проверьте имя пояса в «Лимитах» и наличие tzdata в образе",
+        )
+    else:
+        report.add("Часовой пояс", "ok", f"{name}, сейчас {local:%d.%m.%Y %H:%M}")
 
 
 async def _check_alerts(db: AsyncSession, report: PreflightReport) -> None:
@@ -413,6 +469,7 @@ async def run_preflight(
             await _check_instruction(db, report)
             await _check_money(db, settings, report)
             await _check_knowledge(db, report)
+            await _check_clock(db, report)
             await _check_alerts(db, report)
             await _check_backup(db, report)
             await _check_transport(db, settings, report, with_provider=with_provider)

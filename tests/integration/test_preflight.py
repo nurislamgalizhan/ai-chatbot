@@ -63,7 +63,15 @@ async def test_seeded_installation_passes_the_blocking_checks(
     assert checks["Учётная запись"].status == "ok"
     assert checks["Воркер"].status == "ok"
     # Honest warnings for what the owner still has to do.
-    assert checks["Справка для бота"].status == "warn"
+    # An empty «Вопрос — ответ» is the one that matters most now: with
+    # no entries the model has no catalogue to choose from and every
+    # question silently falls through to searching the documents.
+    assert checks["Вопрос — ответ"].status == "warn"
+    assert checks["Документы"].status == "ok"  # having none is normal
     assert checks["Оповещения владельцу"].status == "warn"
     assert checks["GREEN-API"].status == "warn"
+    # The bot has to know what «сегодня» means, and the container has
+    # to carry the timezone database for it to.
+    assert checks["Часовой пояс"].status == "ok"
+    assert "Almaty" in checks["Часовой пояс"].detail
     assert "можно запускать" in report.render_markdown()

@@ -17,12 +17,11 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
-from app.models import FxRate, KbChunk, KbDocument, KbFaq, WhatsappInstance
+from app.models import FxRate, KbChunk, KbDocument, WhatsappInstance
 from app.models.enums import AnswerStatus, DocStatus, KbLanguage, SourceType
 from app.services import app_settings
 from app.services.agent import activate_version, create_version
 from app.services.app_settings import set_setting
-from app.services.kb_faq import build_pattern
 from app.services.kb_indexing import process_pending_documents
 from app.services.pricing import seed_default_prices
 from app.whatsapp.receiver import GREEN_API_TOKEN_REF
@@ -92,24 +91,41 @@ def _status(answer: FixtureAnswer | None) -> AnswerStatus:
     return AnswerStatus.APPROVED if answer.status == "approved" else AnswerStatus.MACHINE
 
 
-async def _seed_faq(db: AsyncSession, entries: list[FixtureFaq]) -> int:
+async def _seed_qa_entries(db: AsyncSession, entries: list[FixtureFaq]) -> int:
+    """The reference «Вопрос — ответ» section.
+
+    These used to be `kb_faq` rows answered by exact string match. They
+    are now ordinary knowledge-base entries in the `qa` section, chosen
+    by the model from a catalogue of names — so the suite exercises the
+    mechanism the bot actually uses. The title is derived from the
+    first Russian phrasing exactly as migration 0012 derives it, which
+    makes the reference and the owner's migrated database agree.
+
+    Approved translations are appended to the body: the model composes
+    the answer now, so the owner's own Kazakh wording is material to
+    compose from. `machine` drafts stay out — they were never allowed
+    to reach a customer.
+    """
     for entry in entries:
-        faq = KbFaq(
-            normalized_key=entry.key,
-            category=entry.category,
-            answer_ru=entry.answer_ru,
-            answer_ru_status=AnswerStatus.APPROVED,
-            answer_kk=entry.answer_kk.text if entry.answer_kk else None,
-            answer_kk_status=_status(entry.answer_kk),
-            answer_en=entry.answer_en.text if entry.answer_en else None,
-            answer_en_status=_status(entry.answer_en),
-            is_active=True,
+        body = entry.answer_ru
+        for label, answer in (("Казахский", entry.answer_kk), ("English", entry.answer_en)):
+            if answer is not None and answer.status == "approved":
+                body = f"{body}\n\n[{label}]\n{answer.text}"
+        russian = entry.patterns.get("ru") or []
+        db.add(
+            KbDocument(
+                title=(russian[0] if russian else entry.key),
+                search_name=None,
+                section=KbDocument.SECTION_QA,
+                category=entry.category,
+                language=KbLanguage.RU,
+                source_type=SourceType.MANUAL_TEXT,
+                status=DocStatus.ACTIVE,
+                is_searchable=True,
+                body=body,
+                index_state="not_indexed",
+            )
         )
-        db.add(faq)
-        await db.flush()
-        for language, patterns in entry.patterns.items():
-            for pattern in patterns:
-                db.add(build_pattern(faq.id, KbLanguage(language), pattern))
     return len(entries)
 
 
@@ -143,7 +159,7 @@ async def seed_fixture(
             author_user_id=None,
         )
         await activate_version(db, instruction, actor_user_id=None)
-        faq_count = await _seed_faq(db, fixture.faq)
+        faq_count = await _seed_qa_entries(db, fixture.faq)
         for document in fixture.documents:
             db.add(
                 KbDocument(

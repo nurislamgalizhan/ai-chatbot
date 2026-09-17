@@ -1,6 +1,9 @@
 import { api } from "./client";
 
 export interface LimitsSettings {
+  /** IANA name, e.g. Asia/Almaty. Only affects what the bot understands
+   *  by «сегодня» and «завтра» — budget days and reports stay on UTC. */
+  organization_timezone: string;
   max_input_tokens: number;
   max_output_tokens: number;
   max_ai_calls_per_message: number;

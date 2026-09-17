@@ -23,7 +23,14 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from app.ai.chat_provider import ChatProvider, ChatRequest, ChatResult, ChatUsage, VisionRequest
+from app.ai.chat_provider import (
+    ROUTING_MARKER,
+    ChatProvider,
+    ChatRequest,
+    ChatResult,
+    ChatUsage,
+    VisionRequest,
+)
 from app.ai.embeddings import EMBEDDING_DIMENSIONS, EmbeddingProvider, EmbeddingResult
 from app.ai.tokens import count_tokens
 from app.ai.transcription import TranscriptionProvider, TranscriptionRequest, TranscriptionResult
@@ -39,6 +46,9 @@ if TYPE_CHECKING:
 OFFLINE_RAG_MIN_SCORE = 0.10
 
 _SHORT_PREFIX = 3
+#: Shared word prefixes a section name needs before the offline
+#: stand-in will route a question to it.
+_MIN_ROUTING_OVERLAP = 2
 _LONG_PREFIX = 4
 #: A real model reads every retrieved chunk; so does the stand-in — up
 #: to this many numbers per chunk and in total, in order of appearance.
@@ -46,6 +56,27 @@ _MAX_NUMBERS_PER_CHUNK = 12
 _MAX_NUMBERS_IN_ANSWER = 30
 
 _LANGUAGE_LINE_RE = re.compile(r"Язык клиента: (ru|kk|en)")
+#: The catalogue as `render_catalogue` writes it, and the question that
+#: follows it. Parsed rather than passed structurally so the stand-in
+#: breaks loudly if the real prompt changes shape.
+_ROUTING_ENTRY_RE = re.compile(r"^(\d+)\. (.+)$", re.MULTILINE)
+_ROUTING_QUESTION_RE = re.compile(r"Последнее сообщение клиента: (.+)\Z", re.DOTALL)
+#: Messages that need no reference data. Kept tiny and explicit: the
+#: point is to exercise the ОБЩЕЕ branch, not to classify small talk.
+_SMALL_TALK_WORDS = {
+    "здравствуйте",
+    "привет",
+    "салам",
+    "сәлеметсіз",
+    "спасибо",
+    "рахмет",
+    "благодарю",
+    "hello",
+    "hi",
+    "thanks",
+    "пока",
+    "досвидания",
+}
 _SERVICE_LANGUAGE_RE = re.compile(r"Язык ответа: (ru|kk|en)")
 _CHUNK_RE = re.compile(r"<kb_chunk[^>]*>(.*?)</kb_chunk>", re.DOTALL)
 # Prices (2000, 26 000), times (07:00) and phone numbers as they appear
@@ -189,6 +220,8 @@ class OracleChatProvider(ChatProvider):
     @staticmethod
     def answer(request: ChatRequest) -> str:
         last = request.messages[-1]["content"] if request.messages else ""
+        if request.system.startswith(ROUTING_MARKER):
+            return OracleChatProvider.route(last)
         service = _SERVICE_LANGUAGE_RE.search(last)
         if last.startswith("Ситуация:") and service:
             return _SERVICE[service.group(1)]
@@ -203,6 +236,39 @@ class OracleChatProvider(ChatProvider):
         if numbers:
             return with_numbers.format(numbers=", ".join(numbers))
         return without
+
+    @staticmethod
+    def route(user_content: str) -> str:
+        """Stand in for the model choosing a knowledge-base section.
+
+        Without this the oracle would answer the routing prompt with an
+        ordinary sentence, `parse_choice` would read it as "cannot
+        decide", and every case would quietly run down the old vector
+        path — 56 green results proving nothing about the mechanism
+        they are supposed to be testing.
+
+        The choice is lexical on purpose: the offline suite measures
+        ROUTING (which path a question takes), never how well anything
+        writes. It shares `lexical_tokens` with the offline retrieval
+        stand-in so both agree on what "similar" means here.
+        """
+        question_match = _ROUTING_QUESTION_RE.search(user_content)
+        question = question_match.group(1).strip() if question_match else ""
+        if not question:
+            return "НЕТ"
+        if set(token_key(question)) <= _SMALL_TALK_WORDS:
+            return "ОБЩЕЕ"
+        asked = set(lexical_tokens(question))
+        best_index, best_score = 0, 0
+        for line in _ROUTING_ENTRY_RE.finditer(user_content):
+            shared = len(asked & set(lexical_tokens(line.group(2))))
+            if shared > best_score:
+                best_index, best_score = int(line.group(1)), shared
+        # One shared prefix is noise — «курсы охранников» and «аренда
+        # залов» share «кур»/«зал» with half the catalogue. The real
+        # model reads for meaning; the stand-in needs a floor, or it
+        # routes questions the base has no answer for.
+        return str(best_index) if best_score >= _MIN_ROUTING_OVERLAP else "НЕТ"
 
 
 @dataclass

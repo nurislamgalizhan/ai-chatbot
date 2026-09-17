@@ -31,6 +31,13 @@ dependencies = [
     # too-long voice message BEFORE the paid transcription call.
     "pillow>=10.3",
     "mutagen>=1.47",
+    # The organization's wall clock. `zoneinfo` reads the SYSTEM
+    # timezone database, which a slim image may not carry; without it
+    # `Asia/Almaty` silently resolves to UTC and the bot names
+    # yesterday's date for five hours out of every twenty-four. This
+    # package ships the data with the application so the answer does
+    # not depend on how the base image was built.
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

@@ -13,9 +13,19 @@ DocumentStatus = Literal["draft", "active", "archived"]
 AnswerStatusValue = Literal["absent", "machine", "approved"]
 
 
+#: Which part of the knowledge base an entry lives in. «Вопрос —
+#: ответ» is picked by name from a catalogue the model reads and is
+#: never vectorised; «Документы» is chunked and searched by vector.
+Section = Literal["qa", "document"]
+
+
 class DocumentListItem(BaseModel):
     id: int
     title: str
+    #: «Название для поиска» — the English name shown to the model in
+    #: the catalogue, never to the customer.
+    search_name: str | None
+    section: Section
     category: str | None
     language: Language
     status: DocumentStatus
@@ -41,6 +51,8 @@ class DocumentCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=200)
+    search_name: str | None = Field(default=None, max_length=200)
+    section: Section = "document"
     body: str = Field(min_length=1, max_length=200_000)
     category: str | None = Field(default=None, max_length=60)
     language: Language = "ru"
@@ -53,6 +65,8 @@ class DocumentUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str | None = Field(default=None, min_length=1, max_length=200)
+    search_name: str | None = Field(default=None, max_length=200)
+    section: Section | None = None
     body: str | None = Field(default=None, min_length=1, max_length=200_000)
     category: str | None = Field(default=None, max_length=60)
     language: Language | None = None
@@ -179,6 +193,13 @@ class AiLanguageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     language: Literal["kk", "en"]
+
+
+class SearchNameResponse(BaseModel):
+    """The entry with its new English name, and what the click cost."""
+
+    item: DocumentDetail
+    cost_kzt: str
 
 
 class AiPatternsRequest(BaseModel):

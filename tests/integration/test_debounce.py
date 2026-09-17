@@ -222,22 +222,34 @@ async def faq_pair(db_engine) -> None:
                 db.add(build_pattern(faq.id, KbLanguage.RU, pattern))
 
 
-async def test_two_faq_questions_in_one_batch_stay_free(env, faq_pair) -> None:
-    """Merged, their word set matches no pattern, and the pair used to
-    buy a model call. Every part matching means every part is free."""
+async def test_two_questions_in_one_batch_cost_one_answer(env, faq_pair) -> None:
+    """Merging is what makes a debounce window affordable.
+
+    Before the catalogue, a pair of questions that were individually
+    free in the exact-match FAQ became a paid call once merged. There
+    is no free path any more, so the guarantee is different and simpler:
+    however many messages arrive in the window, the customer's questions
+    are answered by ONE routing call and ONE answer call, not by a pair
+    of each.
+    """
     maker = env["maker"]
     await set_debounce(maker, 0)
+    env["chat_provider"].routing_script = [make_result("1", output_tokens=2)]
     chat_id = await make_chat(maker, env["instance_pk"])
     await add_queued(maker, chat_id, "какой у вас адрес")
     await add_queued(maker, chat_id, "во сколько вы работаете")
 
     await env["pipeline"].run_once()
 
-    assert env["chat_provider"].requests == []  # модель не вызывалась
-    reply = await get_reply(maker, chat_id)
-    assert reply is not None
-    assert ADDRESS_ANSWER in reply.body
-    assert HOURS_ANSWER in reply.body
+    assert len(env["chat_provider"].requests) == 1
+    assert len(env["chat_provider"].routing_requests) == 1
+    # Both questions reached the model, not just the last one — and the
+    # router saw them merged too, so a follow-up is placed in context.
+    forwarded = env["chat_provider"].requests[0].messages[-1]["content"]
+    assert "адрес" in forwarded
+    assert "во сколько" in forwarded
+    assert "адрес" in env["chat_provider"].routing_requests[0].messages[0]["content"]
+    assert await get_reply(maker, chat_id) is not None
 
 
 async def test_a_batch_with_one_unknown_question_goes_to_the_model(env, faq_pair) -> None:
@@ -309,6 +321,7 @@ async def test_analytics_still_sees_the_answer_as_one(env, faq_pair) -> None:
     automation percentage must not read that as half-failure."""
     maker = env["maker"]
     await set_debounce(maker, 0)
+    env["chat_provider"].routing_script = [make_result("1", output_tokens=2)]
     chat_id = await make_chat(maker, env["instance_pk"])
     await add_queued(maker, chat_id, "какой у вас адрес")
     await add_queued(maker, chat_id, "во сколько вы работаете")

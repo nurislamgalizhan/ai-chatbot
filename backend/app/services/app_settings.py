@@ -24,9 +24,20 @@ OPERATOR_PAUSE_MINUTES = "operator_pause_minutes"
 # Every new operator message extends the running pause timer.
 OPERATOR_PAUSE_EXTEND = "operator_pause_extend"
 
+# The organization's wall clock, used ONLY to tell the model what
+# "today", "tomorrow" and "are you open now" mean. Everything money
+# touches — budget days, ledger periods, the reports — stays in UTC
+# (phase 8 decision), so changing this never moves a spending limit.
+ORGANIZATION_TIMEZONE = "organization_timezone"
+
 # --- phase 6 keys: context and output caps (SPEC §9.3) ---
 MAX_INPUT_TOKENS = "max_input_tokens"
 MAX_OUTPUT_TOKENS = "max_output_tokens"
+# The ceiling on paid model calls for ONE customer message. Declared
+# since phase 6 but read by nobody until the «Вопрос — ответ» rework:
+# the panel showed the owner a limit that did not exist. It is enforced
+# now, in `generate_reply`, counted in the database rather than in a
+# variable so a retry in a fresh process cannot restart the count.
 MAX_AI_CALLS_PER_MESSAGE = "max_ai_calls_per_message"
 # --- phase 6 keys: money (limits are entered in ₸, SPEC §9.3) ---
 MAX_AI_COST_PER_DIALOG_KZT = "max_ai_cost_per_dialog_kzt"
@@ -126,9 +137,14 @@ DEFAULTS: dict[str, Any] = {
     PANEL_REPLY_MODE: "PAUSED_UNTIL",
     OPERATOR_PAUSE_MINUTES: 60,
     OPERATOR_PAUSE_EXTEND: True,
+    # White-label: a default, not a hardcoded company fact — the owner
+    # changes it in «Лимиты» if the organization sits elsewhere.
+    ORGANIZATION_TIMEZONE: "Asia/Almaty",
     MAX_INPUT_TOKENS: 12000,
     MAX_OUTPUT_TOKENS: 350,
-    MAX_AI_CALLS_PER_MESSAGE: 2,
+    # Choosing the section + writing the answer + the one rewrite the
+    # number barrier may ask for. Lower it to 2 to forbid rewrites.
+    MAX_AI_CALLS_PER_MESSAGE: 3,
     MAX_AI_COST_PER_DIALOG_KZT: 20,
     MAX_AI_COST_PER_USER_PER_DAY_KZT: 50,
     DAILY_AI_BUDGET_KZT: 300,

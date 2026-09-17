@@ -2,11 +2,20 @@ import { api } from "./client";
 
 export type KbLang = "ru" | "kk" | "en";
 export type DocStatus = "draft" | "active" | "archived";
-export type AnswerStatus = "absent" | "machine" | "approved";
+
+/** Which half of the knowledge base an entry lives in.
+ *  `qa` — «Вопрос — ответ»: the model picks the entry by its name and
+ *  reads it whole. `document` — «Документы»: long texts the bot looks
+ *  through for the relevant part. Moving an entry between the two is a
+ *  plain PATCH of this field. */
+export type KbSection = "qa" | "document";
 
 export interface KbDocument {
   id: number;
   title: string;
+  /** English name the bot matches against; never shown to a customer. */
+  search_name: string | null;
+  section: KbSection;
   category: string | null;
   language: KbLang;
   status: DocStatus;
@@ -24,61 +33,23 @@ export interface KbDocumentDetail extends KbDocument {
   created_at: string;
 }
 
-export interface FaqPattern {
-  id: number;
-  language: KbLang;
-  pattern: string;
-}
-
-export interface FaqEntry {
-  id: number;
-  normalized_key: string;
-  category: string | null;
-  is_active: boolean;
-  answer_ru: string | null;
-  answer_ru_status: AnswerStatus;
-  answer_kk: string | null;
-  answer_kk_status: AnswerStatus;
-  answer_en: string | null;
-  answer_en_status: AnswerStatus;
-  patterns: FaqPattern[];
-  can_activate: boolean;
-  blockers: string[];
-  misses_kk: number;
-  misses_en: number;
-  updated_at: string;
-}
-
-export interface AiGenerationResult {
-  item: FaqEntry;
+/** Result of a paid panel action: the updated entry and what the click
+ *  cost, because every paid button in this panel says its price. */
+export interface SearchNameResult {
+  item: KbDocumentDetail;
   cost_kzt: string;
-  added: number;
 }
 
-export interface TranslationRow {
-  faq_id: number;
-  normalized_key: string;
-  category: string | null;
-  source_ru: string | null;
-  language: KbLang;
-  draft: string | null;
-  status: AnswerStatus;
-  miss_count: number;
-}
-
-export interface LanguageMissRow {
-  language: KbLang;
-  faq_id: number | null;
-  normalized_key: string | null;
-  category: string | null;
-  misses: number;
-}
-
-export const listDocuments = (status?: string) =>
-  api<{ items: KbDocument[] }>(
+export const listDocuments = (params?: { section?: KbSection; status?: string }) => {
+  const query = new URLSearchParams();
+  if (params?.section) query.set("section", params.section);
+  if (params?.status) query.set("status", params.status);
+  const suffix = query.toString();
+  return api<{ items: KbDocument[] }>(
     "GET",
-    `/api/kb/documents${status ? `?status=${status}` : ""}`,
+    `/api/kb/documents${suffix ? `?${suffix}` : ""}`,
   );
+};
 
 export const getDocument = (id: number) =>
   api<KbDocumentDetail>("GET", `/api/kb/documents/${id}`);
@@ -86,17 +57,27 @@ export const getDocument = (id: number) =>
 export const createDocument = (payload: {
   title: string;
   body: string;
+  section: KbSection;
+  search_name?: string | null;
   category?: string | null;
+  language?: KbLang;
+  status?: DocStatus;
+  is_searchable?: boolean;
+  valid_until?: string | null;
 }) => api<KbDocumentDetail>("POST", "/api/kb/documents", payload);
 
 export const updateDocument = (
   id: number,
   payload: Partial<{
     title: string;
+    search_name: string | null;
+    section: KbSection;
     body: string;
     category: string | null;
+    language: KbLang;
     status: DocStatus;
     is_searchable: boolean;
+    valid_until: string | null;
   }>,
 ) => api<KbDocumentDetail>("PATCH", `/api/kb/documents/${id}`, payload);
 
@@ -105,6 +86,11 @@ export const deleteDocument = (id: number) =>
 
 export const reindexDocument = (id: number) =>
   api<KbDocumentDetail>("POST", `/api/kb/documents/${id}/reindex`, {});
+
+/** Paid: the model writes the English «Название для поиска». The owner
+ *  sees the result in the field and may overwrite it by hand. */
+export const generateSearchName = (id: number) =>
+  api<SearchNameResult>("POST", `/api/kb/documents/${id}/search-name`, {});
 
 export const listChunks = (id: number) =>
   api<{
@@ -128,46 +114,6 @@ export const documentLog = (id: number) =>
     }[];
   }>("GET", `/api/kb/documents/${id}/log`);
 
-export const listFaq = () => api<{ items: FaqEntry[] }>("GET", "/api/kb/faq");
-
-export const createFaq = (payload: {
-  normalized_key?: string;
-  category: string | null;
-  answer_ru: string;
-  patterns_ru: string[];
-  patterns_kk: string[];
-}) => api<FaqEntry>("POST", "/api/kb/faq", payload);
-
-export const updateFaqAnswer = (
-  id: number,
-  language: KbLang,
-  answer: string | null,
-  status: AnswerStatus,
-) =>
-  api<FaqEntry>("PATCH", `/api/kb/faq/${id}/answer`, {
-    language,
-    answer,
-    status,
-  });
-
-export const activateFaq = (id: number, isActive: boolean) =>
-  api<FaqEntry>("POST", `/api/kb/faq/${id}/activate`, { is_active: isActive });
-
-export const addFaqPattern = (id: number, language: KbLang, pattern: string) =>
-  api<FaqEntry>("POST", `/api/kb/faq/${id}/patterns`, { language, pattern });
-
-export const listTranslations = (language: KbLang, status: string) =>
-  api<{ items: TranslationRow[] }>(
-    "GET",
-    `/api/kb/faq/translations?language=${language}&status=${status}`,
-  );
-
-export const languageMisses = () =>
-  api<{ items: LanguageMissRow[]; total: number }>(
-    "GET",
-    "/api/kb/faq/language-misses",
-  );
-
 export interface SearchHit {
   chunk_id: number;
   document_id: number;
@@ -185,22 +131,3 @@ export interface SearchResult {
 
 export const searchPreview = (query: string) =>
   api<SearchResult>("POST", "/api/kb/search", { query });
-
-export const updateFaq = (
-  id: number,
-  payload: { answer_ru?: string; category?: string | null },
-) => api<FaqEntry>("PATCH", `/api/kb/faq/${id}`, payload);
-
-export const deleteFaq = (id: number) => api<void>("DELETE", `/api/kb/faq/${id}`);
-
-/** Paid: the model writes the translation; it is stored as a draft the
- *  client can never receive until the owner approves it. */
-export const translateFaq = (id: number, language: "kk" | "en") =>
-  api<AiGenerationResult>("POST", `/api/kb/faq/${id}/translate`, { language });
-
-/** Paid: the model proposes how clients actually phrase this question. */
-export const suggestPatterns = (id: number, language: KbLang) =>
-  api<AiGenerationResult>("POST", `/api/kb/faq/${id}/suggest-patterns`, { language });
-
-export const deleteFaqPattern = (faqId: number, patternId: number) =>
-  api<FaqEntry>("DELETE", `/api/kb/faq/${faqId}/patterns/${patternId}`);

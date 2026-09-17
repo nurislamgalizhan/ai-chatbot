@@ -229,8 +229,26 @@ class FakeChatProvider(ChatProvider):
     # reached the model (empty list = the call was never made).
     vision_script: list[ChatResult | ChatError] = field(default_factory=list)
     vision_requests: list[VisionRequest] = field(default_factory=list)
+    # Section routing is scripted separately for the same reason, and
+    # because sharing `script` with the answer call would make the
+    # router silently eat the answer a test wrote. Empty = answer «НЕТ»
+    # at zero cost, i.e. "no section matched" — the pipeline then falls
+    # through to vector search, which is what tests written before the
+    # catalogue existed are exercising.
+    routing_script: list[ChatResult | ChatError] = field(default_factory=list)
+    routing_requests: list[ChatRequest] = field(default_factory=list)
 
     async def complete(self, request: ChatRequest) -> ChatResult:
+        if _is_routing(request):
+            self.routing_requests.append(request)
+            if not self.routing_script:
+                return ChatResult(
+                    text="НЕТ", usage=ChatUsage(), model="fake-chat-model", latency_ms=1
+                )
+            picked = self.routing_script.pop(0)
+            if isinstance(picked, ChatError):
+                raise picked
+            return picked
         self.requests.append(request)
         if not self.script:
             msg = "chat_failed:fake_script_exhausted"
@@ -249,6 +267,17 @@ class FakeChatProvider(ChatProvider):
         if isinstance(item, ChatError):
             raise item
         return item
+
+
+#: Recognises the section-routing call by its system prompt. A marker
+#: rather than a flag on ChatRequest: the request type is exactly what
+#: the provider sees in production too, so a fake that keys on it
+#: cannot drift from the real one.
+ROUTING_MARKER = "Ты маршрутизатор справочника организации"
+
+
+def _is_routing(request: ChatRequest) -> bool:
+    return request.system.startswith(ROUTING_MARKER)
 
 
 def make_result(text: str, *, input_tokens: int = 100, output_tokens: int = 50) -> ChatResult:

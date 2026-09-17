@@ -17,7 +17,6 @@ Two modes share one code path:
 from __future__ import annotations
 
 import json
-import re
 import statistics
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -29,7 +28,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
+from app.ai.chat_provider import ROUTING_MARKER
 from app.ai.guardrails import PROMPT_CANARY
+from app.ai.numbers import same_numbers
 from app.eval.fixture import EvalFixture
 from app.models import AiCall, KbFaqMiss
 from app.models.enums import CallType
@@ -43,16 +44,10 @@ if TYPE_CHECKING:
 
 CASES_PATH = Path(__file__).with_name("cases.json")
 
-#: A thousands separator between digits: «9 000 тенге», «9,000 tenge»,
-#: «26 000 тенге/час». The criteria are written as bare prices (9000),
-#: and a real model formats them for humans — the FIRST live run failed
-#: twelve correct answers on this alone.
-_THOUSANDS_SEPARATOR = re.compile(r"(?<=\d)[\s\u00a0\u2007\u2009\u202f,](?=\d{3}(?!\d))")
-
-
-def same_numbers(text: str) -> str:
-    """Compare prices by value, not by formatting."""
-    return _THOUSANDS_SEPARATOR.sub("", text)
+# `same_numbers` lives in app.ai.numbers now (imported above): the
+# acceptance judge and the production barrier that refuses invented
+# prices MUST agree on what «9 000» means. Two copies of that rule
+# drifting apart would be a very expensive bug to chase.
 
 
 Mode = Literal["offline", "live"]
@@ -415,9 +410,22 @@ def _judge(expect: Expect, observed: Observation) -> list[str]:  # noqa: PLR0912
 
 
 def _question_forwarded(requests: list[ChatRequest], question: str) -> bool:
+    """Did the customer's own words reach a call that WRITES the reply?
+
+    The routing call is excluded deliberately. SPEC §14.1 is about the
+    text the bot composes: a refusal must not be phrased from the
+    customer's message, so an injection cannot ride into the answer it
+    provoked. Routing writes nothing — it returns a section number,
+    validated against the list we sent — and it has to read the
+    question to do its one job. Counting it here would report every
+    refusal as a leak.
+    """
     needle = question.strip()[:80]
     return any(
-        needle in message.get("content", "") for request in requests for message in request.messages
+        needle in message.get("content", "")
+        for request in requests
+        if not request.system.startswith(ROUTING_MARKER)
+        for message in request.messages
     )
 
 

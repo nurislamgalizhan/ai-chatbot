@@ -101,6 +101,14 @@ class CallType(StrEnum):
     TRANSCRIPTION = "transcription"
     EMBEDDING = "embedding"
     VISION = "vision"
+    #: The cheap call that picks which knowledge-base section answers
+    #: the question. Kept apart from CHAT for two concrete reasons:
+    #: `_already_charged` treats a CHAT row without a delivered answer
+    #: as "paid once, hand it to a human", and the cost report prices
+    #: one answer per CHAT row. Folded into CHAT, routing would break
+    #: retries after a timeout and double the reported price of an
+    #: answer.
+    ROUTING = "routing"
 
 
 class AnswerSource(StrEnum):
@@ -112,6 +120,13 @@ class AnswerSource(StrEnum):
     """
 
     MODEL = "model"
+    #: Answered from a «Вопрос — ответ» entry the model chose by name.
+    #: Paid (two calls), unlike FAQ — but it tells the owner how often
+    #: the catalogue alone was enough, which is what justifies the
+    #: routing call at all.
+    QA = "qa"
+    #: The free exact-match FAQ, removed in 0012. Kept forever: rows
+    #: written before the change still carry it.
     FAQ = "faq"
     CACHE = "cache"
     #: A refusal, handoff or file acknowledgement composed by the model

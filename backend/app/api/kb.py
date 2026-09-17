@@ -8,7 +8,7 @@ and the worker embeds them.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -52,8 +52,10 @@ from app.schemas.kb import (
     ProcessingLogItem,
     ProcessingLogResponse,
     SearchHit,
+    SearchNameResponse,
     SearchRequest,
     SearchResponse,
+    Section,
     TranslationReviewItem,
     TranslationReviewResponse,
 )
@@ -61,7 +63,12 @@ from app.security import rate_limit
 from app.security.audit import record_audit
 from app.security.deps import client_ip, get_app_settings, get_db, get_redis, require_admin
 from app.services.generation import GenerationDeps
-from app.services.kb_ai import KbAiError, suggest_patterns, translate_answer
+from app.services.kb_ai import (
+    KbAiError,
+    suggest_patterns,
+    suggest_search_name,
+    translate_answer,
+)
 from app.services.kb_faq import (
     activation_blockers,
     build_pattern,
@@ -129,6 +136,8 @@ def _document_item(document: KbDocument, chunk_count: int) -> DocumentListItem:
     return DocumentListItem(
         id=document.id,
         title=document.title,
+        search_name=document.search_name,
+        section=cast("Section", document.section),
         category=document.category,
         language=document.language.value,
         status=document.status.value,
@@ -150,10 +159,13 @@ async def list_documents(
     db: Annotated[AsyncSession, Depends(get_db)],
     status_filter: Annotated[DocStatus | None, Query(alias="status")] = None,
     category: Annotated[str | None, Query(max_length=60)] = None,
+    section: Annotated[Section | None, Query()] = None,
 ) -> DocumentListResponse:
     stmt = select(KbDocument).where(KbDocument.deleted_at.is_(None))
     if status_filter:
         stmt = stmt.where(KbDocument.status == status_filter)
+    if section:
+        stmt = stmt.where(KbDocument.section == section)
     if category:
         stmt = stmt.where(KbDocument.category == category)
     documents = (
@@ -172,6 +184,8 @@ async def create_document(
 ) -> DocumentDetail:
     document = KbDocument(
         title=body.title.strip(),
+        search_name=(body.search_name or "").strip() or None,
+        section=body.section,
         body=body.body,
         category=body.category,
         language=KbLanguage(body.language),
@@ -250,8 +264,11 @@ async def update_document(
             content_changed = True
     if content_changed:
         document.version += 1
-    # Any of these can change RAG eligibility or content -> reindex.
-    if content_changed or {"status", "is_searchable"} & changes.keys():
+    # Any of these can change eligibility or content -> reindex. Moving
+    # an entry BETWEEN sections matters most: into «Вопрос — ответ» it
+    # must stop being indexed (and its chunks stop being searched),
+    # out of it the chunks have to be built before it can answer.
+    if content_changed or {"status", "is_searchable", "section"} & changes.keys():
         mark_for_indexing(document)
     await bump_kb_version(db)
     await db.flush()
@@ -674,6 +691,58 @@ def _ai_http_error(exc: KbAiError) -> HTTPException:
             else status.HTTP_422_UNPROCESSABLE_ENTITY
         ),
         detail=str(exc),
+    )
+
+
+@router.post("/documents/{document_id}/search-name", response_model=SearchNameResponse)
+async def generate_search_name(
+    document_id: int,
+    request: Request,
+    user: Annotated[AdminUser, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
+) -> SearchNameResponse:
+    """Paid: the model writes the English «Название для поиска».
+
+    Automating the TYPING, not the decision — the owner sees the result
+    in the field and can overwrite it. Priced like every other panel
+    action and booked as «Моя работа в панели» (chat_id NULL).
+    """
+    await _check_ai_rate(redis)
+    document = await _get_document(db, document_id)
+    title, body_text = document.title, document.body
+    # The request's transaction must not stay open across a network
+    # call to OpenAI: on a small VPS that ties up a pool connection.
+    await db.commit()
+    try:
+        result = await suggest_search_name(
+            _ai_deps(request), document_id=document_id, title=title, body=body_text
+        )
+    except KbAiError as exc:
+        raise _ai_http_error(exc) from exc
+
+    document = await _get_document(db, document_id)
+    document.search_name = result.text
+    await bump_kb_version(db)
+    await db.flush()
+    await record_audit(
+        db,
+        action="kb.search_name_generated",
+        actor_user_id=user.id,
+        entity_type="kb_document",
+        entity_id=str(document.id),
+        after={"search_name": result.text},
+        ip=client_ip(request),
+        correlation_id=getattr(request.state, "correlation_id", None),
+    )
+    counts = await _chunk_counts(db, [document.id])
+    return SearchNameResponse(
+        item=DocumentDetail(
+            **_document_item(document, counts.get(document.id, 0)).model_dump(),
+            body=document.body,
+            created_at=document.created_at,
+        ),
+        cost_kzt=str(result.cost_kzt),
     )
 
 

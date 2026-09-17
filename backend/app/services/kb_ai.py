@@ -127,6 +127,47 @@ async def translate_answer(
     return AiTextResult(text=text, cost_usd=result.cost_usd, cost_kzt=result.cost_kzt)
 
 
+#: The English name is a short label, not prose. Savvi cap theirs the
+#: same way and for the same reason: it rides in the catalogue on every
+#: single customer message, so every token is paid for repeatedly.
+_SEARCH_NAME_MAX_TOKENS = 40
+
+
+async def suggest_search_name(
+    deps: GenerationDeps,
+    *,
+    document_id: int,
+    title: str,
+    body: str,
+) -> AiTextResult:
+    """The «Название для поиска»: a short English label for one entry.
+
+    It is what the model reads in the catalogue when it decides which
+    section answers a question — never shown to a customer. English
+    because a Kazakh or mixed-script question frequently has no lexical
+    overlap with the Russian title, and «Hotel» gives the model a
+    second handle on «қонақүй». The owner can always overwrite it.
+    """
+    system = (
+        "You name sections of a company knowledge base for a search index. "
+        "Given a section title and its content, return a SHORT English name: "
+        "2-5 words, no punctuation, no quotes, no explanation, Title Case. "
+        "It must say what question the section answers. Return ONLY the name."
+    )
+    result = await _paid_call(
+        deps,
+        correlation_id=f"kb:{document_id}:search-name",
+        system=system,
+        user=f"{title}\n\n{body[:1000]}",
+        max_output_tokens=_SEARCH_NAME_MAX_TOKENS,
+    )
+    text = " ".join(result.text.strip().strip(_QUOTES).split())
+    if not text:
+        msg = "Модель вернула пустое название"
+        raise KbAiError(msg, retryable=True)
+    return AiTextResult(text=text, cost_usd=result.cost_usd, cost_kzt=result.cost_kzt)
+
+
 async def suggest_patterns(
     deps: GenerationDeps,
     *,

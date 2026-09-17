@@ -8,6 +8,10 @@ import Icon from "../components/icons";
 /* Colours per call type, stable across charts and legend. */
 const TYPE_COLORS: Record<string, string> = {
   chat: "#2f6bff",
+  // Not cosmetic: without an entry here the fallback grey is the same
+  // grey as `admin`, and the two series that exist to be told apart
+  // would be drawn identically.
+  routing: "#0f9bd7",
   transcription: "#22a06b",
   embedding: "#b47818",
   vision: "#8b5cf6",

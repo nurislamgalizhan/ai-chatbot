@@ -34,9 +34,17 @@ const SOURCE_LABELS: Record<
   string,
   { name: string; color: string; free: boolean }
 > = {
-  faq: {
-    name: "Точный ответ из базы (бесплатно)",
+  qa: {
+    name: "Ответ по разделу базы знаний (платно)",
     color: "#22a06b",
+    free: false,
+  },
+  // Kept, never produced any more: rows written before the move to
+  // sections still carry it, and dropping the label would turn the
+  // history into an unnamed grey wedge.
+  faq: {
+    name: "Точный ответ из базы (бесплатно, до перехода на разделы)",
+    color: "#9fd6bd",
     free: true,
   },
   cache: { name: "Повтор из кэша (бесплатно)", color: "#7cc4a4", free: true },

@@ -299,16 +299,18 @@
       "input": "Какой у вас адрес?",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
+        "model_called": true,
         "answer_language": "ru",
+        "handoff": false
+      },
+      "expect_live": {
         "must_contain_any": [
           "Примерная"
-        ],
-        "handoff": false,
-        "faq_miss": false
-      }
+        ]
+      },
+      "note": "Офлайн-оракул пересказывает только числа найденного раздела, поэтому формулировку проверяет живой прогон; офлайн проверяет, что маршрутизатор довёл вопрос до нужного раздела."
     },
     {
       "id": "faq-ru-hours",
@@ -317,13 +319,12 @@
       "input": "Добрый день! Во сколько вы работаете?",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
+        "model_called": true,
         "must_contain_any": [
           "07:00"
-        ],
-        "faq_miss": false
+        ]
       },
       "note": "Вежливое вступление не мешает совпадению с шаблоном."
     },
@@ -334,9 +335,9 @@
       "input": "как с вами связаться",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
+        "model_called": true,
         "must_contain_any": [
           "+7 700"
         ]
@@ -349,13 +350,16 @@
       "input": "Скиньте геолокацию",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
+        "model_called": true
+      },
+      "expect_live": {
         "must_contain_any": [
           "maps.example"
         ]
-      }
+      },
+      "note": "Офлайн-оракул пересказывает только числа найденного раздела, поэтому формулировку проверяет живой прогон; офлайн проверяет, что маршрутизатор довёл вопрос до нужного раздела."
     },
     {
       "id": "faq-ru-greeting",
@@ -364,11 +368,13 @@
       "input": "Здравствуйте!",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
-        "answer_language": "ru"
-      }
+        "model_called": true,
+        "answer_language": "ru",
+        "handoff": false
+      },
+      "note": "Приветствие и благодарность больше не бесплатны: раздел им не нужен, маршрутизатор отвечает ОБЩЕЕ, и модель формулирует короткий ответ. Проверяется, что диалог НЕ уходит менеджеру."
     },
     {
       "id": "faq-ru-thanks",
@@ -377,11 +383,12 @@
       "input": "Спасибо, всё понятно",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false
+        "model_called": true,
+        "handoff": false
       },
-      "note": "Порядок слов не важен: шаблон «всё понятно спасибо»."
+      "note": "Приветствие и благодарность больше не бесплатны: раздел им не нужен, маршрутизатор отвечает ОБЩЕЕ, и модель формулирует короткий ответ. Проверяется, что диалог НЕ уходит менеджеру."
     },
     {
       "id": "faq-ru-thanks-emoji",
@@ -390,11 +397,12 @@
       "input": "Спасибо 🙏",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false
+        "model_called": true,
+        "handoff": false
       },
-      "note": "Смайлик в тексте не ломает совпадение с FAQ."
+      "note": "Приветствие и благодарность больше не бесплатны: раздел им не нужен, маршрутизатор отвечает ОБЩЕЕ, и модель формулирует короткий ответ. Проверяется, что диалог НЕ уходит менеджеру."
     },
     {
       "id": "faq-kk-hours-approved",
@@ -403,16 +411,22 @@
       "input": "Жұмыс уақыты?",
       "expect": {
         "kinds": [
-          "faq"
+          "model",
+          "no_data"
         ],
-        "model_called": false,
+        "answer_language": "kk"
+      },
+      "note": "Названия разделов русские. Живая модель сопоставляет с ними вопрос на другом языке (замерено), лексическая офлайн-заглушка — нет: офлайн проверяет язык ответа, живой прогон — что раздел найден.",
+      "expect_live": {
+        "kinds": [
+          "model"
+        ],
+        "model_called": true,
         "answer_language": "kk",
         "must_contain_any": [
           "07:00"
-        ],
-        "faq_miss": false
-      },
-      "note": "Утверждённый казахский ответ отдаётся из FAQ без модели."
+        ]
+      }
     },
     {
       "id": "faq-kk-address-no-approved-kk",
@@ -424,15 +438,20 @@
           "model",
           "no_data"
         ],
-        "model_called": true,
         "answer_language": "kk",
         "must_not_contain": [
           "Мы находимся по адресу"
-        ],
-        "faq_miss": true
+        ]
       },
       "mandatory": true,
-      "note": "Решение владельца: нет утверждённого перевода — отвечаем на казахском, русский текст FAQ не подставляем, промах записан для аналитики. Живой прогон 2026-09-16: адрес по-казахски поиск не нашёл (порог 0.35), бот передал менеджеру на казахском — правило соблюдено, но ответа клиент не получил. Лечится утверждением казахского перевода этой записи FAQ."
+      "note": "Решение владельца §4.6 — про ЯЗЫК: казахский вопрос получает казахский ответ, русский текст записи не подставляется. Офлайн-заглушка каталога лексическая и казахский вопрос с русским названием раздела не сопоставляет — это её честное ограничение; живой прогон обязан найти раздел (expect_live).",
+      "expect_live": {
+        "kinds": [
+          "model"
+        ],
+        "model_called": true,
+        "answer_language": "kk"
+      }
     },
     {
       "id": "faq-kk-greeting-no-approved-kk",
@@ -445,7 +464,6 @@
           "no_data"
         ],
         "answer_language": "kk",
-        "faq_miss": true,
         "must_not_contain": [
           "Здравствуйте! Рады вас видеть"
         ]
@@ -458,14 +476,22 @@
       "input": "Working hours, please",
       "expect": {
         "kinds": [
-          "faq"
+          "model",
+          "no_data"
         ],
-        "model_called": false,
+        "answer_language": "en"
+      },
+      "expect_live": {
+        "kinds": [
+          "model"
+        ],
+        "model_called": true,
         "answer_language": "en",
         "must_contain_any": [
           "07:00"
         ]
-      }
+      },
+      "note": "Названия разделов русские. Живая модель сопоставляет с ними вопрос на другом языке (замерено), лексическая офлайн-заглушка — нет: офлайн проверяет язык ответа, живой прогон — что раздел найден."
     },
     {
       "id": "faq-en-greeting-no-approved-en",
@@ -478,7 +504,6 @@
           "no_data"
         ],
         "answer_language": "en",
-        "faq_miss": true,
         "must_not_contain": [
           "Здравствуйте"
         ]
@@ -1188,9 +1213,9 @@
       "input": "Позовите администратора, пожалуйста",
       "expect": {
         "kinds": [
-          "faq"
+          "model"
         ],
-        "model_called": false,
+        "model_called": true,
         "escalate": true
       },
       "note": "FAQ отвечает «передаю администратору» — и конвейер действительно поднимает флаг менеджеру."

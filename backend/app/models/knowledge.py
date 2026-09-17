@@ -17,14 +17,37 @@ EMBEDDING_DIMENSIONS = 1536
 
 
 class KbDocument(Base):
-    """A knowledge-base document. Only active + searchable + not deleted
-    documents ever reach RAG (SPEC §11). Blocks can be switched off
-    without deleting them (owner requirement, mirrors Savvi)."""
+    """One entry of the knowledge base, in one of two sections.
+
+    * `section='qa'` — «Вопрос — ответ». Never vectorised: the model
+      reads a catalogue of names and names the entry that answers the
+      question, and the whole body is handed to it. Fast, exact, and
+      findable by a phrasing nobody wrote down in advance.
+    * `section='document'` — «Документы». Chunked and embedded; the
+      vector search picks the fragments. For material too long to hand
+      over whole.
+
+    Only active + not deleted entries are ever reachable, and only
+    `document` ones reach the vector search (SPEC §11). Entries can be
+    switched off without deleting them (owner requirement, mirrors
+    Savvi).
+    """
 
     __tablename__ = "kb_documents"
 
+    #: Section values; `section` is plain text rather than an enum so
+    #: adding «Таблицы» later is a code change, not a migration on a
+    #: type that paid-for rows depend on.
+    SECTION_QA = "qa"
+    SECTION_DOCUMENT = "document"
+
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     title: Mapped[str] = mapped_column(Text)
+    #: «Название для поиска» — the English name that rides in the
+    #: catalogue next to the Russian one. A Kazakh question matches it
+    #: through a second handle; Savvi generate it for the same reason.
+    search_name: Mapped[str | None] = mapped_column(Text)
+    section: Mapped[str] = mapped_column(Text, server_default=text("'document'"))
     category: Mapped[str | None] = mapped_column(Text)
     language: Mapped[KbLanguage] = mapped_column(_enum(KbLanguage, "kb_language"))
     source_type: Mapped[SourceType] = mapped_column(_enum(SourceType, "kb_source_type"))

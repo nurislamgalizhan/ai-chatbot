@@ -585,6 +585,10 @@ def call_type_labels() -> dict[str, str]:
     """Owner-facing names; the enum values stay in the database."""
     return {
         CallType.CHAT.value: "Ответы",
+        # Deliberately not «Поиск по базе знаний» — that is EMBEDDING,
+        # and two indistinguishable rows in «На что уходят деньги»
+        # would be worse than no row at all.
+        CallType.ROUTING.value: "Выбор раздела базы знаний",
         CallType.TRANSCRIPTION.value: "Распознавание речи",
         CallType.EMBEDDING.value: "Поиск по базе знаний",
         CallType.VISION.value: "Распознавание фото",

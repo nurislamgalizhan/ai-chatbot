@@ -514,6 +514,26 @@ export default function LimitsPage() {
       </section>
 
       <section className="card">
+        <h2>Часовой пояс организации</h2>
+        <p className="muted">
+          По нему бот понимает «сегодня», «завтра» и «работаете ли вы сейчас».
+        </p>
+        <label className="limit-field">
+          <span>Часовой пояс</span>
+          <input
+            value={form.organization_timezone}
+            onChange={(e) => update({ organization_timezone: e.target.value })}
+            placeholder="Asia/Almaty"
+          />
+          <span className="muted">
+            Название пояса в международном формате, например Asia/Almaty. На
+            деньги не влияет: сутки бюджета и отчёты считаются по всемирному
+            времени UTC — при поясе Алматы дневной лимит обнуляется в 05:00.
+          </span>
+        </label>
+      </section>
+
+      <section className="card">
         <h2>Оповещения в WhatsApp</h2>
         <p className="muted">
           Бот напишет вам сам, если исчерпан бюджет, пропала связь с WhatsApp,

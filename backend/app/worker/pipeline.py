@@ -146,16 +146,17 @@ def reply_outbound_id(correlation_id: str) -> uuid.UUID:
     return uuid.uuid5(REPLY_NAMESPACE, correlation_id)
 
 
-def answer_source_of(kind: str) -> AnswerSource:
+def answer_source_of(kind: str, *, from_catalogue: bool = False) -> AnswerSource:
     """Map a generation outcome to what the reports count.
 
-    Everything that is not a model answer, an FAQ hit or a cache hit is
-    a service message (a refusal, a handoff, a file acknowledgement).
+    A model answer splits in two: QA when the «Вопрос — ответ»
+    catalogue supplied the material, MODEL when vector search did.
+    Both are paid; telling them apart is how the owner sees whether the
+    routing call is earning its keep. Everything else is a service
+    message (a refusal, a handoff, a file acknowledgement).
     """
     if kind == "model":
-        return AnswerSource.MODEL
-    if kind == "faq":
-        return AnswerSource.FAQ
+        return AnswerSource.QA if from_catalogue else AnswerSource.MODEL
     if kind == "cache":
         return AnswerSource.CACHE
     return AnswerSource.SERVICE
@@ -576,9 +577,6 @@ class AiPipeline:
                     memory=memory,
                     summary=summary,
                     merged_count=len(text_messages),
-                    # The individual messages, so the FAQ can be tried per
-                    # message when the merged text matches no pattern.
-                    parts=parts,
                     attempt=retry_count,
                 ),
             )
@@ -704,7 +702,7 @@ class AiPipeline:
                     claim.chat_id,
                     claim.correlation_id,
                     outcome.text,
-                    answer_source_of(outcome.kind),
+                    answer_source_of(outcome.kind, from_catalogue=outcome.answered_from_catalogue),
                 )
                 await enqueue_text(
                     db,

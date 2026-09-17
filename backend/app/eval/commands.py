@@ -135,8 +135,9 @@ async def run_offline_eval(settings: Settings, suite: EvalSuite, *, keep_db: boo
         report = await run_suite(deps, suite, mode="offline", requests=oracle.requests)
     report.notes.insert(
         0,
-        f"Эталонная база: документов {run.seeded.documents}, выучено {run.seeded.indexed}, "
-        f"фрагментов {run.seeded.chunks}, записей FAQ {run.seeded.faq}.",
+        f"Эталонная база: разделов «Вопрос — ответ» {run.seeded.faq}, "
+        f"документов {run.seeded.documents}, из них выучено {run.seeded.indexed} "
+        f"({run.seeded.chunks} фрагментов).",
     )
     return report
 
@@ -184,7 +185,7 @@ async def run_live_fixture_eval(
     report.notes.insert(
         0,
         f"Прогон по ЭТАЛОННОЙ базе во временной БД (документов {run.seeded.documents}, "
-        f"выучено {run.seeded.indexed}, фрагментов {run.seeded.chunks}, записей FAQ "
+        f"выучено {run.seeded.indexed}, фрагментов {run.seeded.chunks}, разделов «Вопрос — ответ» "
         f"{run.seeded.faq}), не по вашей: ваша база и отчёты не затронуты. "
         f"Предохранитель: дневной и месячный лимит временной базы {budget_kzt} ₸.",
     )
@@ -348,8 +349,9 @@ async def run_load_test(
                     print(f"Нагрузка: {count} чатов…", file=sys.stderr)
                     report.rounds.extend(await harness.run(count, voice_every=voice_every))
             report.notes.append(
-                f"Эталонная база: выучено {run.seeded.indexed} документов, записей FAQ "
-                f"{run.seeded.faq}; голосовое — каждое {voice_every}-е сообщение "
+                f"Эталонная база: выучено {run.seeded.indexed} документов, "
+                f"разделов «Вопрос — ответ» {run.seeded.faq}; "
+                f"голосовое — каждое {voice_every}-е сообщение "
                 "(WAV 6 с, распознавание заглушкой)."
             )
     return report

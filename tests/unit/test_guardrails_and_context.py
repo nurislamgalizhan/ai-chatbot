@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from app.ai.context_builder import (
     SECURITY_RULES,
     ContextInput,
     HistoryTurn,
     build_context,
+    in_timezone,
 )
 from app.ai.guardrails import PROMPT_CANARY, check_input, check_output
 from app.services.chat_memory import extract_updates
@@ -99,6 +102,37 @@ def test_context_order_and_stable_prefix() -> None:
     assert built.messages[1]["content"] == "Здравствуйте"
     assert built.kb_chunk_ids == [1, 2]
     assert built.trimmed == []
+
+
+def test_the_clock_reaches_the_model_without_breaking_the_cached_prefix() -> None:
+    """A training centre answers about «завтра» and «работаете ли сейчас»,
+    so the model must know the date. It must NOT go into the stable
+    block: that prefix is cached by the provider, and a string that
+    changes every minute would throw the discount away."""
+    moment = in_timezone(datetime(2026, 9, 17, 9, 31, tzinfo=UTC), "Asia/Almaty")
+    built = build_context(_context_input(now=moment))
+
+    context_block = built.messages[0]["content"]
+    assert "четверг, 17 сентября 2026" in context_block
+    # Wall clock, not UTC: 09:31 UTC is 14:31 in Almaty.
+    assert "14:31 (UTC+5)" in context_block
+    # LAST in the block, after the sections: a string that changes every
+    # minute placed earlier would cap the cacheable prefix at itself.
+    assert context_block.index("<kb_chunk") < context_block.index("Сейчас:")
+    # The stable prefix stays byte-identical to the one built without a
+    # clock — that is the whole point of putting the date lower down.
+    assert built.system == build_context(_context_input()).system
+    later = build_context(
+        _context_input(now=in_timezone(datetime(2026, 9, 17, 10, 44, tzinfo=UTC), "Asia/Almaty"))
+    )
+    assert later.system == built.system
+    assert later.messages[0]["content"] != context_block
+
+
+def test_an_unusable_timezone_falls_back_to_utc_loudly() -> None:
+    moment = datetime(2026, 9, 17, 9, 31, tzinfo=UTC)
+    assert in_timezone(moment, "Mars/Olympus").utcoffset() == timedelta(0)
+    assert in_timezone(moment, "Asia/Almaty").utcoffset() == timedelta(hours=5)
 
 
 def test_context_trims_history_then_summary_then_chunks() -> None:

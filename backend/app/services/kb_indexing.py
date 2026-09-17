@@ -54,10 +54,18 @@ def embedding_input(title: str, piece: str) -> str:
 
 
 def is_indexable(document: KbDocument) -> bool:
+    """«Вопрос — ответ» is never embedded.
+
+    Without the section test, switching such an entry on would set
+    `index_state='pending'` and the worker would buy embeddings for
+    text that must not be vectorised at all — money spent to produce
+    chunks that then compete with the entry itself in the prompt.
+    """
     return (
         document.status is DocStatus.ACTIVE
         and document.is_searchable
         and document.deleted_at is None
+        and document.section == KbDocument.SECTION_DOCUMENT
     )
 
 

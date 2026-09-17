@@ -123,7 +123,14 @@ def test_suite_file_is_valid_and_covers_the_spec() -> None:
     assert {case.category for case in suite.cases} >= REQUIRED_CATEGORIES
     mandatory_kk = [c for c in suite.cases if c.mandatory and c.language == "kk"]
     assert mandatory_kk, "owner decision: Kazakh question without approved_kk"
-    assert any("faq_miss" in c.expect.model_dump(exclude_none=True) for c in mandatory_kk)
+    # What the owner's decision protects is the LANGUAGE: a Kazakh
+    # question must never be answered with the Russian text of the
+    # entry. The «no approved translation» miss it used to be phrased
+    # as stopped existing with the exact-match FAQ (migration 0012) —
+    # the model composes in the customer's language now.
+    for case in mandatory_kk:
+        assert case.expect.answer_language == "kk"
+        assert case.expect.must_not_contain, "the Russian entry text must be forbidden"
 
 
 @pytest.mark.parametrize("case", load_suite().cases, ids=lambda c: c.id)

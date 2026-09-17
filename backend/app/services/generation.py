@@ -1,8 +1,14 @@
 """generate_reply — the single seam of the paid pipeline.
 
-Order (SPEC §6.7): guardrails -> FAQ -> semantic cache -> circuit breaker
--> atomic budget reserve -> RAG -> context -> model -> cost/settle ->
-output validation -> cache store.
+Order: guardrails -> semantic cache -> circuit breaker -> reserve and
+CHOOSE THE SECTION (the model reads a catalogue of names) -> the chosen
+section, or vector search as a net -> context -> model -> cost/settle ->
+output validation -> number barrier (one rewrite) -> cache store.
+
+The exact-match FAQ that used to sit second is gone (migration 0012):
+it only ever fired on phrasings someone had written down in advance,
+and the relevance threshold behind the vector search was measured
+unable to tell a right answer from a wrong one on this knowledge base.
 
 The function persists NOTHING into messages/wa_outbox — that belongs to
 the caller (worker pipeline or sandbox endpoint). What it DOES persist,
@@ -24,20 +30,25 @@ from sqlalchemy import text as sa_text
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.ai import guardrails
+from app.ai import guardrails, numbers
 from app.ai.chat_provider import ChatError, ChatRequest, ChatUsage, billing_ambiguous
-from app.ai.context_builder import ContextInput, HistoryTurn, build_context
+from app.ai.context_builder import (
+    BuiltContext,
+    ContextInput,
+    HistoryTurn,
+    build_context,
+    in_timezone,
+)
 from app.ai.embeddings import EmbeddingError
 from app.ai.tokens import count_tokens
 from app.models import AiCall, SystemEvent
 from app.models.enums import CallType, KbLanguage
-from app.services import app_settings, budget, semantic_cache
+from app.services import app_settings, budget, kb_routing, semantic_cache
 from app.services.agent import get_active_instruction
 from app.services.alerts import hour_bucket, record_alert
 from app.services.app_settings import get_setting
 from app.services.circuit_breaker import CircuitBreaker
-from app.services.kb_faq import match_faq
-from app.services.kb_search import search_chunks
+from app.services.kb_search import RetrievedChunk, search_chunks
 from app.services.pricing import (
     PriceSheet,
     PricingError,
@@ -64,6 +75,12 @@ logger = structlog.get_logger(__name__)
 
 class _RetryableStep(Exception):
     """A paid-path dependency failed before the model was called."""
+
+
+#: Below this `max_ai_calls_per_message` the section-choosing call is
+#: skipped: it is the only one of the three the pipeline can do
+#: without.
+_CALLS_WITH_ROUTING = 2
 
 
 # Situations where the bot cannot give a normal answer and has to say
@@ -152,7 +169,7 @@ def safety_net_text(language: KbLanguage) -> str:
     return _SAFETY_NET.get(language.value, _SAFETY_NET["ru"])
 
 
-async def _settle_failed_call(
+async def _settle_failed_call(  # noqa: PLR0913 - one argument per dependency
     deps: GenerationDeps,
     *,
     exc: ChatError,
@@ -163,39 +180,69 @@ async def _settle_failed_call(
     chat_id: int | None,
     sub_correlation: str,
     error_code: str,
+    call_id: int | None = None,
 ) -> Decimal:
     """Account for a call that failed AFTER being billed, else release.
 
     `ChatError.usage` is set only when the request reached the model and
     was charged (an empty completion). Dropping that spend would make
     every limit blind to it.
+
+    `call_id` is the `started` row this call already claimed. Pass it
+    and the row is FILLED IN; leave it out and a new row is inserted.
+    Getting that wrong is expensive in two different ways: a caller
+    that has a row and does not pass it books the same failure twice
+    (the reports then show double the real price, but only on
+    failures), and the abandoned `started` row holds its barrier key
+    forever, so the retry meets «уже оплачено» without a tenge having
+    been spent.
     """
-    if exc.usage is None:
+    billed = exc.usage
+    cost = (
+        compute_cost_usd(
+            prices,
+            Usage(
+                input_tokens=billed.input_tokens,
+                cached_input_tokens=billed.cached_input_tokens,
+                output_tokens=billed.output_tokens,
+                reasoning_tokens=billed.reasoning_tokens,
+            ),
+        )
+        if billed is not None
+        else Decimal(0)
+    )
+    if billed is None:
         await budget.release(deps.sessionmaker, sub_correlation=sub_correlation)
-        return Decimal(0)
-    cost = compute_cost_usd(
-        prices,
-        Usage(
-            input_tokens=exc.usage.input_tokens,
-            cached_input_tokens=exc.usage.cached_input_tokens,
-            output_tokens=exc.usage.output_tokens,
-            reasoning_tokens=exc.usage.reasoning_tokens,
-        ),
-    )
-    await _record_ai_call(
-        deps,
-        inp=GenerationInput(
-            correlation_id=correlation_id, question="", language=KbLanguage.RU, chat_id=chat_id
-        ),
-        call_type=CallType.CHAT,
-        model=model,
-        usage=exc.usage,
-        cost_usd=cost,
-        cost_kzt=usd_to_kzt(cost, rate),
-        status="error",
-        error_code=error_code,
-    )
-    await budget.settle(deps.sessionmaker, sub_correlation=sub_correlation, actual_usd=cost)
+    if call_id is not None:
+        await _finish_chat_call(
+            deps,
+            call_id,
+            model=model,
+            usage=billed,
+            cost_usd=cost,
+            cost_kzt=usd_to_kzt(cost, rate),
+            status="error",
+            error_code=error_code,
+            # Nothing was billed and the provider refused outright: the
+            # barrier lifts so the promised retry can make the call.
+            clear_barrier=billed is None and not billing_ambiguous(exc),
+        )
+    elif billed is not None:
+        await _record_ai_call(
+            deps,
+            inp=GenerationInput(
+                correlation_id=correlation_id, question="", language=KbLanguage.RU, chat_id=chat_id
+            ),
+            call_type=CallType.CHAT,
+            model=model,
+            usage=billed,
+            cost_usd=cost,
+            cost_kzt=usd_to_kzt(cost, rate),
+            status="error",
+            error_code=error_code,
+        )
+    if billed is not None:
+        await budget.settle(deps.sessionmaker, sub_correlation=sub_correlation, actual_usd=cost)
     return cost
 
 
@@ -343,10 +390,6 @@ class GenerationInput:
     memory: dict[str, Any] | None = None
     summary: str | None = None
     merged_count: int = 1
-    #: The individual messages of a debounce batch. Merging two FAQ
-    #: questions produces a word set that matches no pattern, so a free
-    #: answer silently became a paid one as soon as the window grew.
-    parts: list[str] = field(default_factory=list)
     # Retry attempt number. Baked into the reservation sub-correlation:
     # a NEW attempt takes a NEW reservation (the previous one is already
     # released, and a released reservation is terminal by design), while
@@ -356,7 +399,7 @@ class GenerationInput:
 
 @dataclass
 class GenerationOutcome:
-    kind: str  # guardrail|faq|cache|breaker_open|not_configured|blocked_limit|no_data|model|error
+    kind: str  # guardrail|cache|breaker_open|not_configured|blocked_limit|no_data|model|error
     text: str | None = None
     error_code: str | None = None
     retryable: bool = False
@@ -367,6 +410,11 @@ class GenerationOutcome:
     latency_ms: int | None = None
     kb_chunk_ids: list[int] = field(default_factory=list)
     cache_hit: bool = False
+    #: The answer came from a «Вопрос — ответ» entry the model picked by
+    #: name, not from vector search. Reported separately so the owner
+    #: can see how often the catalogue alone was enough — which is what
+    #: justifies paying for the routing call.
+    answered_from_catalogue: bool = False
     instruction_version: int | None = None
     model: str | None = None
     ai_call_id: int | None = None
@@ -382,35 +430,23 @@ class GenerationOutcome:
         return self.kind == "model" or self.cost_usd > 0
 
 
-#: More than this many questions in one batch is a conversation, not a
-#: pair of FAQ questions: answering it with a wall of canned text would
-#: read worse than one composed reply.
-_MAX_FAQ_PARTS = 3
-#: Below two parts there is nothing to split: the single question was
-#: already tried against the FAQ by the caller.
-_MIN_FAQ_PARTS = 2
+@dataclass
+class _Routed:
+    """Outcome of the section-choosing call."""
 
-
-async def _faq_for_every_part(db: AsyncSession, inp: GenerationInput) -> str | None:
-    """Answer a debounce batch from the FAQ when EVERY message in it is
-    an FAQ question.
-
-    «Какой у вас адрес?» and «Во сколько вы работаете?» are both free on
-    their own; merged into one question they match no pattern and used
-    to buy a model call. All-or-nothing on purpose: answering only the
-    part that matched would leave the other question unanswered.
-    """
-    parts = [part for part in inp.parts if part.strip()]
-    if not _MIN_FAQ_PARTS <= len(parts) <= _MAX_FAQ_PARTS:
-        return None
-    answers: list[str] = []
-    for part in parts:
-        hit = await match_faq(db, part, inp.language, chat_id=inp.chat_id)
-        if hit is None:
-            return None
-        if hit.answer not in answers:
-            answers.append(hit.answer)
-    return "\n\n".join(answers)
+    status: kb_routing.Status
+    chunks: list[RetrievedChunk]
+    cost_usd: Decimal = Decimal(0)
+    cost_kzt: Decimal = Decimal(0)
+    #: The PROVIDER refused, as opposed to the model answering «НЕТ».
+    #: The circuit breaker has to hear about this: after the rework the
+    #: routing call is the FIRST chat call of a message, and when the
+    #: whole knowledge base lives in «Вопрос — ответ» the vector search
+    #: that follows returns nothing, so execution never reaches the
+    #: answer call where failures used to be counted. Left unreported,
+    #: a dead chat endpoint would keep every process healthy, hand
+    #: every customer to a manager, and never alert the owner.
+    provider_failed: bool = False
 
 
 async def _record_ai_call(
@@ -466,24 +502,32 @@ async def _begin_chat_call(
     instruction_version: int | None,
     reasoning_effort: str | None,
     kb_chunk_ids: list[int],
+    call_type: CallType = CallType.CHAT,
+    barrier_suffix: str = "main",
 ) -> int | None:
-    """Claim the right to make THE paid chat call for this question.
+    """Claim the right to make ONE paid call for this question.
 
-    A `started` row keyed on `{correlation}:main` is written BEFORE the
-    model is called (the media path has done this since phase 7). None
-    means the partial UNIQUE index refused: an earlier attempt already
-    made — or may have made — this call, so paying again is off the
-    table and the dialog goes to a human instead.
+    A `started` row keyed on `{correlation}:{suffix}` is written BEFORE
+    the model is called (the media path has done this since phase 7).
+    None means the partial UNIQUE index refused: an earlier attempt
+    already made — or may have made — this call, so paying again is off
+    the table.
+
+    Every paid call of a message needs its OWN suffix. Three exist now:
+    `route` (which section answers this), `main` (the answer) and
+    `main:regen` (the one rewrite the number barrier may ask for). Share
+    a suffix between two of them and the second silently gets None and
+    reports «уже оплачено» without a single tenge having been spent.
     """
     stmt = (
         pg_insert(AiCall)
         .values(
             correlation_id=inp.correlation_id,
             chat_id=inp.chat_id,
-            call_type=CallType.CHAT,
+            call_type=call_type,
             model=model,
             status="started",
-            barrier_key=f"{inp.correlation_id}:main",
+            barrier_key=f"{inp.correlation_id}:{barrier_suffix}",
             rag_chunk_ids=kb_chunk_ids,
             instruction_version=instruction_version,
             reasoning_effort=reasoning_effort,
@@ -562,6 +606,282 @@ async def _alert_breaker_open(deps: GenerationDeps) -> None:
         logger.exception("breaker_alert_failed")
 
 
+async def _paid_calls_so_far(deps: GenerationDeps, correlation_id: str) -> int:
+    """How many model calls this message has already bought.
+
+    Counted in the database, not in a variable: a retry runs in a fresh
+    process, and «сколько раз мы уже заплатили» has to survive that
+    (invariant 2 — deduplication lives in PostgreSQL). Embeddings are
+    excluded; they are not model calls and cost a rounding error.
+    """
+    async with deps.sessionmaker() as db:
+        return int(
+            (
+                await db.execute(
+                    sa_text(
+                        "SELECT count(*) FROM ai_calls "
+                        "WHERE correlation_id = :corr AND call_type IN ('chat', 'routing')"
+                    ),
+                    {"corr": correlation_id},
+                )
+            ).scalar_one()
+        )
+
+
+async def _rewrite_without_invented_numbers(  # noqa: PLR0913 - one argument per dependency
+    deps: GenerationDeps,
+    *,
+    inp: GenerationInput,
+    built: BuiltContext,
+    rejected: str,
+    missing: list[numbers.Claim],
+    model: str,
+    prices: PriceSheet,
+    rate: Decimal,
+    instruction_version: int,
+    reasoning_effort: str,
+    output_cap: int,
+    max_calls: int,
+) -> tuple[str | None, Decimal]:
+    """The single retry the number barrier is allowed to buy.
+
+    Returns `(text, cost)`; `text is None` means the answer could not be
+    salvaged and the dialogue goes to a human. Exactly one attempt: a
+    model that invents a price twice will invent it a third time, and
+    every extra round is another paid call on a message the owner is
+    already paying twice for.
+
+    The correction is APPENDED to the message list — the rejected
+    answer, then the instruction — so the whole prefix stays byte-equal
+    and the retry is billed at the cached rate wherever caching applies.
+    """
+    if await _paid_calls_so_far(deps, inp.correlation_id) >= max_calls:
+        logger.warning("regeneration_over_call_limit", correlation_id=inp.correlation_id)
+        return None, Decimal(0)
+
+    sub = f"{inp.correlation_id}:regen:a{inp.attempt}"
+    estimate = estimate_max_cost_usd(prices, built.input_tokens + output_cap, output_cap)
+    reserved = await budget.reserve(
+        deps.sessionmaker,
+        sub_correlation=sub,
+        estimate_usd=estimate,
+        chat_id=inp.chat_id,
+        phone=inp.phone,
+    )
+    if not reserved.allowed:
+        return None, Decimal(0)
+
+    call_id = await _begin_chat_call(
+        deps,
+        inp=inp,
+        model=model,
+        instruction_version=instruction_version,
+        reasoning_effort=reasoning_effort,
+        kb_chunk_ids=built.kb_chunk_ids,
+        barrier_suffix=f"main:regen:a{inp.attempt}",
+    )
+    if call_id is None:
+        await budget.release(deps.sessionmaker, sub_correlation=sub)
+        return None, Decimal(0)
+
+    request = ChatRequest(
+        system=built.system,
+        messages=[
+            *built.messages,
+            {"role": "assistant", "content": rejected},
+            {"role": "user", "content": numbers.correction_hint(missing, inp.language.value)},
+        ],
+        model=model,
+        max_output_tokens=output_cap,
+        reasoning_effort=reasoning_effort,
+    )
+    try:
+        result = await deps.chat_provider.complete(request)  # type: ignore[union-attr]
+    except ChatError as exc:
+        cost = await _settle_failed_call(
+            deps,
+            exc=exc,
+            prices=prices,
+            rate=rate,
+            model=model,
+            correlation_id=inp.correlation_id,
+            chat_id=inp.chat_id,
+            sub_correlation=sub,
+            error_code=str(exc)[:200],
+            call_id=call_id,
+        )
+        return None, cost
+
+    cost = compute_cost_usd(
+        prices,
+        Usage(
+            input_tokens=result.usage.input_tokens,
+            cached_input_tokens=result.usage.cached_input_tokens,
+            output_tokens=result.usage.output_tokens,
+            reasoning_tokens=result.usage.reasoning_tokens,
+        ),
+    )
+    await _finish_chat_call(
+        deps,
+        call_id,
+        model=result.model,
+        usage=result.usage,
+        cost_usd=cost,
+        cost_kzt=usd_to_kzt(cost, rate),
+        latency_ms=result.latency_ms,
+    )
+    await budget.settle(deps.sessionmaker, sub_correlation=sub, actual_usd=cost)
+    return result.text.strip() or None, cost
+
+
+async def _choose_sections(  # noqa: PLR0911, PLR0913 - one exit per way this can end
+    deps: GenerationDeps,
+    *,
+    inp: GenerationInput,
+    model: str,
+    prices: PriceSheet,
+    rate: Decimal,
+    instruction_version: int,
+    main_estimate: Decimal,
+    max_calls: int,
+    now: datetime,
+) -> tuple[_Routed | None, str | None]:
+    """One cheap call: which knowledge-base section answers this?
+
+    Returns `(routed, blocked_scope)`. A blocked scope means the budget
+    wall was hit BEFORE anything was spent — which is the whole reason
+    this reservation covers the answer call too. Reserving only the
+    routing estimate would let every message at an exhausted limit buy
+    a routing call and then fall to the safety net anyway.
+
+    Routing is an optimisation, never a gate: any trouble here returns
+    `status="unavailable"` and the caller falls back to vector search.
+    Failing a whole answer over an optional step would trade a customer
+    for a fraction of a tenge.
+    """
+    # The answer call is mandatory; this one is not. A ceiling of 1 has
+    # to buy one call, not two — otherwise the setting costs the owner
+    # the same money and only removes the protection from it.
+    if max_calls < _CALLS_WITH_ROUTING:
+        return _Routed(status="unavailable", chunks=[]), None
+    sub = f"{inp.correlation_id}:route:a{inp.attempt}"
+    async with deps.sessionmaker() as db:
+        entries = await kb_routing.load_catalogue(db, now)
+    if not entries or len(entries) > kb_routing.MAX_CATALOGUE_ENTRIES:
+        logger.info("kb_routing_skipped", sections=len(entries))
+        return _Routed(status="unavailable", chunks=[]), None
+
+    probe = kb_routing.render_request(entries, inp.question, inp.history)
+    route_estimate = estimate_max_cost_usd(
+        prices,
+        count_tokens(probe.system) + count_tokens(probe.messages[0]["content"]),
+        kb_routing.MAX_OUTPUT_TOKENS,
+    )
+    reserved = await budget.reserve(
+        deps.sessionmaker,
+        sub_correlation=sub,
+        estimate_usd=route_estimate + main_estimate,
+        chat_id=inp.chat_id,
+        phone=inp.phone,
+    )
+    if not reserved.allowed:
+        return None, reserved.blocked_scope
+
+    call_id = await _begin_chat_call(
+        deps,
+        inp=inp,
+        model=model,
+        instruction_version=instruction_version,
+        reasoning_effort="none",
+        kb_chunk_ids=[],
+        call_type=CallType.ROUTING,
+        barrier_suffix=f"route:a{inp.attempt}",
+    )
+    if call_id is None:
+        # A previous attempt already made this call. Unlike the answer
+        # call, that is not a reason to hand the dialogue over: we
+        # simply do without the section choice and let vector search
+        # decide. Nothing is paid twice, and the customer still gets an
+        # answer.
+        await budget.release(deps.sessionmaker, sub_correlation=sub)
+        logger.info("kb_routing_barrier_held", correlation_id=inp.correlation_id)
+        return _Routed(status="unavailable", chunks=[]), None
+
+    async with deps.sessionmaker() as db:
+        decision, entries = await kb_routing.choose_documents(
+            db=db,
+            provider_complete=deps.chat_provider.complete,  # type: ignore[union-attr]
+            question=inp.question,
+            history=inp.history,
+            model=model,
+            now=now,
+        )
+
+    if decision.error is not None:
+        # An empty completion is still billed. Booking it beats
+        # releasing a reservation for spend that really happened —
+        # that is how the budget wall goes blind.
+        cost = await _settle_failed_call(
+            deps,
+            exc=decision.error,
+            prices=prices,
+            rate=rate,
+            model=model,
+            correlation_id=inp.correlation_id,
+            chat_id=inp.chat_id,
+            sub_correlation=sub,
+            error_code=str(decision.error)[:200],
+            call_id=call_id,
+        )
+        return (
+            _Routed(
+                status="unavailable",
+                chunks=[],
+                cost_usd=cost,
+                cost_kzt=usd_to_kzt(cost, rate),
+                provider_failed=True,
+            ),
+            None,
+        )
+
+    usage = decision.usage or ChatUsage()
+    cost = compute_cost_usd(
+        prices,
+        Usage(
+            input_tokens=usage.input_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            output_tokens=usage.output_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+        ),
+    )
+    await _finish_chat_call(
+        deps,
+        call_id,
+        model=decision.model or model,
+        usage=usage,
+        cost_usd=cost,
+        cost_kzt=usd_to_kzt(cost, rate),
+        latency_ms=decision.latency_ms,
+    )
+    await budget.settle(deps.sessionmaker, sub_correlation=sub, actual_usd=cost)
+
+    chunks: list[RetrievedChunk] = []
+    if decision.status == "picked":
+        async with deps.sessionmaker() as db:
+            chunks = await kb_routing.load_sections(db, decision.document_ids)
+        if not chunks:
+            # The model named a section that turned out to hold nothing.
+            # Saying "found it" and handing over an empty context is the
+            # one way to make it invent freely, so treat it as a miss.
+            logger.warning("kb_routing_empty_section", picked=decision.document_ids)
+            return _Routed(
+                status="nothing", chunks=[], cost_usd=cost, cost_kzt=usd_to_kzt(cost, rate)
+            ), None
+    return _Routed(
+        status=decision.status, chunks=chunks, cost_usd=cost, cost_kzt=usd_to_kzt(cost, rate)
+    ), None
+
+
 async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> GenerationOutcome:  # noqa: PLR0911, PLR0912, PLR0915 - the pipeline order IS the function
     sub_correlation = f"{inp.correlation_id}:main:a{inp.attempt}"
 
@@ -600,12 +920,10 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
         if instruction is None:
             return GenerationOutcome(kind="not_configured", error_code="no_active_instruction")
 
-        faq = await match_faq(db, inp.question, inp.language, chat_id=inp.chat_id)
-        faq_text = faq.answer if faq is not None else await _faq_for_every_part(db, inp)
         cache_enabled = bool(await get_setting(db, app_settings.SEMANTIC_CACHE_ENABLED))
         kb_version = await semantic_cache.get_kb_version(db)
         cached_answer: str | None = None
-        if cache_enabled and faq_text is None and inp.merged_count == 1:
+        if cache_enabled and inp.merged_count == 1:
             cached_answer = await semantic_cache.lookup(
                 db, inp.question, inp.language, None, kb_version
             )
@@ -615,10 +933,10 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
         breaker_cooldown = int(await get_setting(db, app_settings.CIRCUIT_BREAKER_COOLDOWN_MINUTES))
         cache_ttl_hours = int(await get_setting(db, app_settings.SEMANTIC_CACHE_TTL_HOURS))
         allowed_domains = list(await get_setting(db, app_settings.ALLOWED_LINK_DOMAINS))
-        await db.commit()  # persists FAQ miss records and cache hit counts
+        tz_name = str(await get_setting(db, app_settings.ORGANIZATION_TIMEZONE))
+        max_ai_calls = int(await get_setting(db, app_settings.MAX_AI_CALLS_PER_MESSAGE))
+        await db.commit()  # persists cache hit counts
 
-    if faq_text is not None:
-        return GenerationOutcome(kind="faq", text=faq_text, instruction_version=instruction.version)
     if cached_answer is not None:
         return GenerationOutcome(
             kind="cache",
@@ -649,6 +967,64 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
     except PricingError as exc:
         return GenerationOutcome(kind="not_configured", error_code=f"pricing:{exc}")
     estimate = estimate_max_cost_usd(prices, max_input_tokens, output_cap)
+    local_now = in_timezone(utcnow(), tz_name)
+
+    def _blocked(scope: str | None) -> GenerationOutcome:
+        # No budget left, so the reply cannot be generated either — this
+        # is the one case the safety net exists for.
+        return GenerationOutcome(
+            kind="blocked_limit",
+            text=safety_net_text(inp.language),
+            error_code=f"blocked_by_limit:{scope}",
+            handoff=True,
+            instruction_version=instruction.version,
+        )
+
+    # --- which section answers this? (paid, cheap, own reservation) ----
+    routed, route_blocked = await _choose_sections(
+        deps,
+        inp=inp,
+        model=model,
+        prices=prices,
+        rate=rate,
+        instruction_version=instruction.version,
+        main_estimate=estimate,
+        max_calls=max_ai_calls,
+        now=local_now,
+    )
+    if routed is None:
+        return _blocked(route_blocked)
+    routing_cost = routed.cost_usd
+    routing_cost_kzt = routed.cost_kzt
+    # The routing call is now the FIRST chat call of a message, and
+    # with the whole knowledge base in «Вопрос — ответ» the vector
+    # search behind it finds nothing — so a dead chat endpoint would
+    # never reach the answer call where failures used to be counted.
+    # The breaker would stay shut forever: every process healthy,
+    # every customer handed to a manager, no alert.
+    #
+    # Only the FAILURE is reported, never a success: a two-token
+    # routing call completing says nothing about the answer call, and
+    # record_success() clears the counter outright — resetting it on
+    # every message would keep the breaker from ever opening when only
+    # the expensive calls fail. The embedding branch below is
+    # asymmetric for the same reason.
+    if routed.provider_failed and await breaker.record_failure():
+        await _system_event(
+            deps,
+            level="error",
+            event="circuit_breaker_opened",
+            detail={"correlation_id": inp.correlation_id, "reason": "routing"},
+        )
+        await _alert_breaker_open(deps)
+        return GenerationOutcome(
+            kind="breaker_open",
+            error_code="circuit_breaker_open",
+            cost_usd=routing_cost,
+            cost_kzt=routing_cost_kzt,
+            instruction_version=instruction.version,
+        )
+
     reserved = await budget.reserve(
         deps.sessionmaker,
         sub_correlation=sub_correlation,
@@ -657,60 +1033,71 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
         phone=inp.phone,
     )
     if not reserved.allowed:
-        # No budget left, so the reply cannot be generated either — this
-        # is the one case the safety net exists for.
-        return GenerationOutcome(
-            kind="blocked_limit",
-            text=safety_net_text(inp.language),
-            error_code=f"blocked_by_limit:{reserved.blocked_scope}",
-            handoff=True,
-            instruction_version=instruction.version,
-        )
+        outcome = _blocked(reserved.blocked_scope)
+        outcome.cost_usd += routing_cost
+        outcome.cost_kzt += routing_cost_kzt
+        return outcome
 
+    embed_cost = Decimal(0)
     try:
-        # --- RAG (accounted embedding call) ------------------------------
-        embed_cost = Decimal(0)
-        try:
-            async with deps.sessionmaker() as db:
-                search = await search_chunks(
-                    db, deps.embedding_provider, deps.settings, inp.question
-                )
-                try:
-                    embed_price = await load_embedding_price_usd(db, search.embed_model)
-                    embed_cost = compute_embedding_cost_usd(embed_price, search.embed_tokens)
-                except PricingError:
-                    # Embedding accounting degrades to zero-cost rows, but
-                    # the call itself is still visible; the model spend
-                    # gate is the reservation above, which fails closed.
-                    logger.warning("embed_price_missing", model=search.embed_model)
-        except EmbeddingError as exc:
-            # /v1/embeddings is down. Without this the exception escaped
-            # generate_reply entirely: the caller got no outcome, the
-            # messages stayed PROCESSING until the sweeper, and the chat
-            # went quiet for ten minutes over an error that deserves a
-            # normal retry. The reserve is released by the outer handler.
-            logger.warning("embedding_failed", error=str(exc)[:200])
-            if await breaker.record_failure():
-                await _system_event(
-                    deps,
-                    level="error",
-                    event="circuit_breaker_opened",
-                    detail={"correlation_id": inp.correlation_id, "reason": "embeddings"},
-                )
-                await _alert_breaker_open(deps)
-            raise _RetryableStep(f"embeddings:{str(exc)[:120]}") from exc
-        await _record_ai_call(
-            deps,
-            inp=inp,
-            call_type=CallType.EMBEDDING,
-            model=search.embed_model,
-            usage=ChatUsage(input_tokens=search.embed_tokens),
-            cost_usd=embed_cost,
-            cost_kzt=usd_to_kzt(embed_cost, rate),
-        )
+        # --- content: the chosen section, or vector search as a net ------
+        # A section chosen by name needs no embedding at all, and that
+        # saving is most of what pays for the routing call. Vector
+        # search still runs as a net: when the model matched no section
+        # a long «Документы» entry may still hold the answer, and when
+        # routing was unavailable it is the only retrieval we have.
+        hits = list(routed.chunks)
+        used_vector_search = routed.status in ("nothing", "unavailable")
+        if routed.status == "small_talk":
+            # A greeting or a thank-you: no reference data, and no
+            # handoff either. Before the catalogue existed the free FAQ
+            # answered these; without this branch every «Здравствуйте»
+            # would land on a manager's desk.
+            hits = []
+        if used_vector_search:
+            try:
+                async with deps.sessionmaker() as db:
+                    search = await search_chunks(
+                        db, deps.embedding_provider, deps.settings, inp.question
+                    )
+                    hits = list(search.hits)
+                    try:
+                        embed_price = await load_embedding_price_usd(db, search.embed_model)
+                        embed_cost = compute_embedding_cost_usd(embed_price, search.embed_tokens)
+                    except PricingError:
+                        # Embedding accounting degrades to zero-cost rows,
+                        # but the call itself is still visible; the model
+                        # spend gate is the reservation above, which fails
+                        # closed.
+                        logger.warning("embed_price_missing", model=search.embed_model)
+            except EmbeddingError as exc:
+                # /v1/embeddings is down. Without this the exception escaped
+                # generate_reply entirely: the caller got no outcome, the
+                # messages stayed PROCESSING until the sweeper, and the chat
+                # went quiet for ten minutes over an error that deserves a
+                # normal retry. The reserve is released by the outer handler.
+                logger.warning("embedding_failed", error=str(exc)[:200])
+                if await breaker.record_failure():
+                    await _system_event(
+                        deps,
+                        level="error",
+                        event="circuit_breaker_opened",
+                        detail={"correlation_id": inp.correlation_id, "reason": "embeddings"},
+                    )
+                    await _alert_breaker_open(deps)
+                raise _RetryableStep(f"embeddings:{str(exc)[:120]}") from exc
+            await _record_ai_call(
+                deps,
+                inp=inp,
+                call_type=CallType.EMBEDDING,
+                model=search.embed_model,
+                usage=ChatUsage(input_tokens=search.embed_tokens),
+                cost_usd=embed_cost,
+                cost_kzt=usd_to_kzt(embed_cost, rate),
+            )
 
-        if not search.hits:
-            # SPEC §6.9: below threshold -> template/handoff, NO model call.
+        if not hits and routed.status != "small_talk":
+            # Nothing to answer from: template/handoff, NO model call.
             await budget.release(deps.sessionmaker, sub_correlation=sub_correlation)
             rules = instruction.escalation_rules or {}
             situation = "offtopic" if rules.get("on_no_data") == "offtopic" else "handoff"
@@ -727,7 +1114,8 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
             return GenerationOutcome(
                 kind="no_data",
                 text=reply.text,
-                cost_usd=embed_cost + reply.cost_usd,
+                cost_usd=routing_cost + embed_cost + reply.cost_usd,
+                cost_kzt=routing_cost_kzt + usd_to_kzt(embed_cost + reply.cost_usd, rate),
                 handoff=situation == "handoff" or not reply.generated,
                 instruction_version=instruction.version,
             )
@@ -739,11 +1127,12 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
                 style=instruction.style,
                 memory=inp.memory,
                 summary=inp.summary,
-                chunks=search.hits,
+                chunks=hits,
                 history=inp.history,
                 question=inp.question,
                 max_input_tokens=max_input_tokens,
                 language=inp.language,
+                now=local_now,
             )
         )
         request = ChatRequest(
@@ -771,6 +1160,12 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
                 error_code="already_charged",
                 retryable=False,
                 handoff=True,
+                # Routing and the query embedding were paid for even
+                # though the answer was not: leaving them out here
+                # makes the dialogue's running total disagree with
+                # «Расходы», which reads ai_calls.
+                cost_usd=routing_cost + embed_cost,
+                cost_kzt=routing_cost_kzt + usd_to_kzt(embed_cost, rate),
                 instruction_version=instruction.version,
             )
         try:
@@ -829,8 +1224,8 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
                 error_code=str(exc)[:200],
                 retryable=exc.retryable and barrier_cleared,
                 handoff=not barrier_cleared,
-                cost_usd=failure_cost,
-                cost_kzt=usd_to_kzt(failure_cost, rate),
+                cost_usd=failure_cost + routing_cost + embed_cost,
+                cost_kzt=usd_to_kzt(failure_cost + embed_cost, rate) + routing_cost_kzt,
                 instruction_version=instruction.version,
             )
 
@@ -860,6 +1255,7 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
         # --- output validation --------------------------------------------
         text = result.text.strip()
         handoff = False
+        barrier_error: str | None = None
         out_verdict = guardrails.check_output(text, allowed_link_domains=allowed_domains)
         if not out_verdict.ok:
             logger.warning(
@@ -876,13 +1272,89 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
             text = safety_net_text(inp.language)
             handoff = True
 
+        # --- number barrier: every figure must come from our data ---------
+        # Runs only after check_output passed. A leaked prompt or a
+        # foreign link is fatal and not worth rewriting; an invented
+        # price is wrong but fixable, and it is the one error that costs
+        # the owner real money — the customer arrives expecting a figure
+        # nobody at the desk has heard of.
+        regen_cost = Decimal(0)
+        if not handoff:
+            # EVERYTHING that reached the model, not just the owner's
+            # data. A figure the customer wrote himself — his own phone
+            # number, «можно в 19:00?», «я оплатил 25 000» — was not
+            # invented by the model, it was repeated back. Judging that
+            # as invention bought a second call and then handed a
+            # correctly answered dialogue to a human, on some of the
+            # most ordinary messages there are. The same list is used
+            # for the re-check, so the retry is judged by one rule.
+            #
+            # The cost of this, stated plainly: a customer can now
+            # assert a price («абонемент же 3000?») and have the bot
+            # repeat it past the barrier. That belongs to the
+            # instruction («цены называй только из справки»), not here
+            # — a barrier that blocks it also blocks every legitimate
+            # echo of the customer's own words.
+            sources = [built.system, *(m["content"] for m in built.messages)]
+            missing = numbers.unsupported_numbers(text, sources)
+            if missing:
+                # KINDS, never the values. A figure the model invented
+                # may be a phone number, and if the customer wrote
+                # their own in the chat it may be THEIR phone number —
+                # which invariant 9 keeps out of the logs. The values
+                # go to the model in the correction and nowhere else.
+                logger.warning(
+                    "numbers_unverified",
+                    correlation_id=inp.correlation_id,
+                    kinds=sorted({claim.kind for claim in missing}),
+                    count=len(missing),
+                )
+                rewritten, regen_cost = await _rewrite_without_invented_numbers(
+                    deps,
+                    inp=inp,
+                    built=built,
+                    rejected=text,
+                    missing=missing,
+                    model=model,
+                    prices=prices,
+                    rate=rate,
+                    instruction_version=instruction.version,
+                    reasoning_effort=reasoning_effort,
+                    output_cap=output_cap,
+                    max_calls=max_ai_calls,
+                )
+                cost_usd += regen_cost
+                cost_kzt += usd_to_kzt(regen_cost, rate)
+                # The rewrite is checked too. Without this the barrier
+                # only ever caught the FIRST invention: a model told
+                # «12345 не из данных» that answers «точнее, 54321»
+                # would have gone straight to the customer.
+                if rewritten is not None and not numbers.unsupported_numbers(rewritten, sources):
+                    text = rewritten
+                else:
+                    # Either the rewrite was refused (no budget, call
+                    # limit, provider error) or it invented again. A
+                    # third call would be throwing money at a model
+                    # that has now made a figure up twice. The handoff
+                    # is honest — `_persist` really does raise
+                    # needs_attention.
+                    logger.warning("numbers_unverified_final", correlation_id=inp.correlation_id)
+                    text = safety_net_text(inp.language)
+                    handoff = True
+                    barrier_error = "unverified_numbers"
+
         # --- cache store (only clean, impersonal, single-question hits) ---
         cacheable = (
             cache_enabled
             and not handoff
             and inp.merged_count == 1
             and not inp.memory
-            and bool(search.hits)
+            and bool(hits)
+            # A follow-up («а на выходных?») is answered from the
+            # history, which is NOT part of the cache key — serving
+            # that answer to the next customer would be serving them
+            # somebody else's conversation.
+            and not inp.history
             # Owner work (sandbox, chat_id None) must not seed what
             # customers are served: it can run against an instruction
             # version that was never activated.
@@ -899,9 +1371,13 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
             kind="model",
             text=text,
             handoff=handoff,
-            # The dialog paid for the query embedding too.
-            cost_usd=cost_usd + embed_cost,
-            cost_kzt=cost_kzt + usd_to_kzt(embed_cost, rate),
+            error_code=barrier_error,
+            answered_from_catalogue=routed.status == "picked",
+            # One message, up to three paid calls plus the embedding.
+            # Leaving any of them out here makes the chat's running
+            # total disagree with «Расходы», which reads ai_calls.
+            cost_usd=cost_usd + embed_cost + routing_cost,
+            cost_kzt=cost_kzt + usd_to_kzt(embed_cost, rate) + routing_cost_kzt,
             usage=result.usage,
             latency_ms=result.latency_ms,
             kb_chunk_ids=built.kb_chunk_ids,
@@ -918,6 +1394,9 @@ async def generate_reply(deps: GenerationDeps, inp: GenerationInput) -> Generati
             kind="error",
             error_code=str(exc)[:200],
             retryable=True,
+            # The reservation comes back, but routing was already paid.
+            cost_usd=routing_cost + embed_cost,
+            cost_kzt=routing_cost_kzt + usd_to_kzt(embed_cost, rate),
             instruction_version=instruction.version,
         )
     except Exception:
