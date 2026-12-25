@@ -2,7 +2,7 @@
 
 Security note: GREEN-API puts the token into the URL path. Every error is
 re-raised as a sanitized ProviderError that carries neither URL nor token,
-and httpx logging stays disabled.
+and `configure_logging` silences httpx, which logs full URLs at INFO.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from app.whatsapp.provider import (
     ProviderError,
     RawNotification,
     SendResult,
+    WhatsAppGroup,
     WhatsAppProvider,
 )
 from app.whatsapp.schemas import (
@@ -366,6 +367,21 @@ class GreenApiProvider(WhatsAppProvider):
         except ProviderError:
             return None
         return len(payload) if isinstance(payload, list) else None
+
+    async def list_groups(self) -> list[WhatsAppGroup]:
+        """Only when the owner presses the button in «Лимиты»."""
+        payload = await self._request(
+            "getContacts", "GET", self._path("getContacts"), params={"group": "true"}
+        )
+        if not isinstance(payload, list):
+            return []
+        # The filter is repeated here: the full answer is the owner's
+        # whole address book, and none of it may reach the panel.
+        return [
+            WhatsAppGroup(id=str(item["id"]), name=str(item.get("name") or "").strip()[:100])
+            for item in payload
+            if isinstance(item, dict) and str(item.get("id", "")).endswith("@g.us")
+        ]
 
     async def check_number(self, phone: str) -> bool | None:
         """Does this number have WhatsApp? Used before trusting a number

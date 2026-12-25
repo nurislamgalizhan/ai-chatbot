@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from app.config import Settings
 
 
-#: The worker runs eleven loops plus a pipeline semaphore of 8, so it
+#: The worker runs fourteen loops plus a pipeline semaphore of 8, so it
 #: can ask for far more sessions at once than an HTTP process. With a
 #: pool of ten, the extra callers queued behind `pool_timeout` and the
 #: loops that lost the race (retention, alerts, recovery) silently made

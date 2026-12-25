@@ -116,7 +116,8 @@ raw_payload jsonb, received_at, processed_at, status
 поле обнуляется планировщиком через `RETENTION_RAW_PAYLOAD_DAYS` (дефолт 30)
 после `processed_at`; строка с метаданными остаётся для дедупликации.
 Групповые уведомления получают `status=ignored` без создания чата
-[РЕШЕНИЕ: бот в группах не читает и не пишет].
+[РЕШЕНИЕ: бот группы не читает; пишет только в группу администраторов —
+через `wa_outbox.purpose='manager'`, см. 18.6].
 
 ## 6a. `wa_outbox` **[РАСШИРЕНИЕ]**
 
@@ -520,6 +521,21 @@ detail jsonb, created_at.
 `UNIQUE (kind, event_key, period_key)` — повторная проверка порога в тот же
 день/месяц не рождает второй алерт.
 
+### 18.6 `manager_requests` **[РАСШИРЕНИЕ, 2026-12-25]**
+
+Одно сообщение клиента, для которого нужен человек. Воркер превращает
+строки в сообщения группе администраторов.
+
+| Поле | Смысл |
+|---|---|
+| `chat_id`, `trigger_message_id`, `reason` | что и почему; UNIQUE — повтор конвейера не создаёт второй запрос |
+| `status` | `pending` → `queued` → `sent`; не доставлено → снова `pending`; `skipped` — причина в `last_error` (`answered`, `expired`, `dry_run`, `group_off`) |
+| `not_before` | раньше не отправлять (бронь собирает детали, повтор после сбоя) |
+| `outbound_message_id` | в какое сообщение `wa_outbox` вошёл; одно сообщение может закрывать несколько запросов |
+
+Текст клиента не копируется — читается из `messages` в момент отправки.
+Завершённые строки удаляются вместе со следами транспорта (retention).
+
 ## 19. Retention (сводка; политика — в security-and-cost-controls.md)
 
 | Данные | Срок |
@@ -563,6 +579,7 @@ detail jsonb, created_at.
 | `semantic_cache (hash, language, category, kb_version)` | детерминированный ключ кэша + инвалидация |
 | `agent_instructions (is_active) WHERE is_active` | две активные инструкции одновременно |
 | `alert_notifications (kind, event_key, period_key)` | спам одинаковыми алертами |
+| `manager_requests (chat_id, trigger_message_id, reason)` | повторное обращение в группу администраторов по одному сообщению |
 | `model_prices (model, unit, effective_from)` | неоднозначность цены на момент вызова |
 | `fx_rates (pair, effective_from)` | неоднозначность курса периода |
 | `admin_user (phone)` | двойная учётка на один логин |

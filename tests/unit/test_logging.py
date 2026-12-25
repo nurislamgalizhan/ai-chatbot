@@ -1,6 +1,11 @@
+import io
+import logging
 import os
+from types import SimpleNamespace
 
-from app.observability.logging import _redact, mask_phone
+import httpx
+
+from app.observability.logging import _redact, configure_logging, mask_phone
 
 
 def test_mask_phone() -> None:
@@ -71,3 +76,21 @@ def test_tracebacks_do_not_carry_local_variables(capsys) -> None:
     # The traceback itself must still be there — this is about locals,
     # not about hiding failures.
     assert "RuntimeError" in written
+
+
+def test_http_clients_do_not_write_credentials_into_the_log() -> None:
+    """GREEN-API keeps its token in the URL, and httpx logs every URL at
+    INFO: the live container log held a working credential per request."""
+    root = logging.getLogger()
+    before = root.handlers[:], root.level
+    stream = io.StringIO()
+    root.handlers = []
+    try:
+        configure_logging(SimpleNamespace(log_level="INFO"), stream=stream)
+        with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+            client.get("https://api.green-api.com/waInstance1101/getSettings/s3cr3t-token")
+        logging.getLogger("app").info("still logging")
+    finally:
+        root.handlers, root.level = before
+    assert "s3cr3t-token" not in stream.getvalue()
+    assert "still logging" in stream.getvalue()

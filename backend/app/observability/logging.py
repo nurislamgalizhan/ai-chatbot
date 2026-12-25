@@ -22,6 +22,12 @@ _PHONE_RE = re.compile(r"\+\d{6,14}\d")
 
 REQUEST_ID_HEADER = "X-Request-ID"
 
+#: HTTP clients log the FULL URL of every request at INFO. GREEN-API puts
+#: its token into the URL path and media links are signed, so one ordinary
+#: request writes a working credential into the container log — in stdlib
+#: logging, where the redaction below never sees it.
+_URL_LOGGING_CLIENTS = ("httpx", "httpcore", "httpx2", "httpcore2", "urllib3")
+
 
 def mask_phone(phone: str) -> str:
     """+77019481555 -> +7701***1555 — never log full phone numbers."""
@@ -48,6 +54,8 @@ def configure_logging(settings: Settings, *, stream: TextIO | None = None) -> No
     """
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
     logging.basicConfig(level=level, format="%(message)s", stream=stream)
+    for name in _URL_LOGGING_CLIENTS:
+        logging.getLogger(name).setLevel(logging.WARNING)
     structlog.configure(
         logger_factory=structlog.PrintLoggerFactory(file=stream),
         processors=[

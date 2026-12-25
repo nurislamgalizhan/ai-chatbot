@@ -14,7 +14,10 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install
-        run: pip install -e "backend[dev]"
+        # The same exact versions the image ships; dev tools on top.
+        run: |
+          pip install --require-hashes -r backend/requirements.lock
+          pip install -e "backend[dev]"
       - name: Ruff
         working-directory: backend
         run: |
@@ -27,7 +30,10 @@ jobs:
         working-directory: backend
         run: bandit -q -r app -c pyproject.toml
       - name: pip-audit
-        run: pip-audit --skip-editable
+        # CVE-2026-137940 has no fixed release: a crash in ImageMath
+        # division, which this project never calls. Drop the flag once
+        # Pillow ships a fix.
+        run: pip-audit --skip-editable --ignore-vuln CVE-2026-137940
       - name: Tests (against real PostgreSQL via testcontainers)
         run: pytest tests -q
 

@@ -54,6 +54,10 @@ class LimitsSettings(BaseModel):
     #: sent to any number, alerts only accumulate in «Система».
     alert_phone: str = Field(default="", max_length=20)
     alerts_enabled: bool = True
+    #: Required, no default: a panel tab opened before this field existed
+    #: must fail to save rather than silently switch the group off.
+    manager_group_id: str = Field(max_length=60, pattern=r"^$|^\d{5,32}(-\d{5,20})?@g\.us$")
+    manager_group_name: str = Field(max_length=100)
     disk_alert_percent: int = Field(ge=50, le=99)
     queue_alert_depth: int = Field(ge=1, le=10_000)
     backup_stale_hours: int = Field(ge=6, le=720)

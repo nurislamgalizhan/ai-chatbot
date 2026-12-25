@@ -16,6 +16,7 @@ from app.models.chat import (
     ChatModeHistory,
     ChatTag,
     InternalNote,
+    ManagerRequest,
     Message,
     Tag,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "KbFaqMiss",
     "KbFaqPattern",
     "KbProcessingLog",
+    "ManagerRequest",
     "MediaJob",
     "LoginChallenge",
     "Message",

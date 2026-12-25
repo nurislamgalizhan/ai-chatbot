@@ -27,6 +27,12 @@ MAX_DECODED_PIXELS = 40_000_000
 # SPEC §13: 1024-1280 px on the longest side.
 TARGET_LONGEST_SIDE = 1280
 _JPEG_QUALITY = 82
+# What WhatsApp actually sends. Pillow otherwise picks a decoder by the
+# file's own magic bytes, so a "photo" could be a TIFF or JPEG 2000 and
+# reach parsers nobody here needs — that is where its memory-corruption
+# bugs keep being found. MPO, the JPEG variant phone cameras produce, is
+# opened by the JPEG plugin and has no name of its own here.
+_ACCEPTED_FORMATS = ("JPEG", "PNG", "WEBP")
 # Cheap "is this a scan of a card/ID" hint: a tightly cropped card is
 # much wider than tall. A phone photo of a card is NOT caught by this —
 # documented weakness, which is exactly why real documents are never
@@ -74,7 +80,7 @@ def prepare_image(data: bytes) -> PreparedImage:
     previous_limit = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = MAX_DECODED_PIXELS
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with Image.open(io.BytesIO(data), formats=_ACCEPTED_FORMATS) as image:
             original_width, original_height = image.size
             if original_width * original_height > MAX_DECODED_PIXELS:
                 msg = "image_failed:too_many_pixels"

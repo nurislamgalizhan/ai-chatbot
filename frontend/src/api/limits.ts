@@ -32,6 +32,9 @@ export interface LimitsSettings {
   media_reply_cooldown_minutes: number;
   alert_phone: string;
   alerts_enabled: boolean;
+  /** WhatsApp group id («…@g.us»); empty = nothing is sent to a group. */
+  manager_group_id: string;
+  manager_group_name: string;
   disk_alert_percent: number;
   queue_alert_depth: number;
   backup_stale_hours: number;

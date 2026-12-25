@@ -43,6 +43,14 @@ class SendResult:
 
 
 @dataclass(frozen=True)
+class WhatsAppGroup:
+    """A group this number is a member of."""
+
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
 class InstanceHealth:
     """What the provider says about itself, beyond "authorized".
 
@@ -127,6 +135,10 @@ class WhatsAppProvider(ABC):
         of a made-up number.
         """
         return InstanceHealth()
+
+    async def list_groups(self) -> list[WhatsAppGroup]:
+        """Groups this number is in, so the owner picks one by name."""
+        raise UnsupportedOperationError("list_groups")
 
     async def check_number(self, phone: str) -> bool | None:
         """Does this number have WhatsApp? None = cannot tell."""

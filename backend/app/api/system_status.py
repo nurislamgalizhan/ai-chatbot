@@ -11,6 +11,7 @@ characters (SPEC §12.9).
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
@@ -19,7 +20,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AlertNotification, SystemEvent, WhatsappInstance
+from app.models import AdminUser, AlertNotification, SystemEvent, WhatsappInstance
 from app.schemas.system_status import (
     AlertRow,
     AlertsStatus,
@@ -31,14 +32,20 @@ from app.schemas.system_status import (
     SystemEventsResponse,
     SystemStatusResponse,
     TestAlertResponse,
+    TestGroupResponse,
     TransportStatus,
+    WhatsAppGroupRow,
+    WhatsAppGroupsResponse,
 )
-from app.security.deps import get_app_settings, get_db, require_admin
+from app.security.audit import record_audit
+from app.security.deps import client_ip, get_app_settings, get_db, require_admin
 from app.security.secrets import mask_secret
 from app.services import app_settings, monitoring
 from app.services.alerts import alert_text, hour_bucket, record_alert
 from app.services.app_settings import get_setting
+from app.services.manager_requests import GROUP_ID_RE, TEST_TEXT
 from app.whatsapp.green_api import GreenApiProvider, settings_problems
+from app.whatsapp.outbox import MANAGER_PURPOSE, enqueue_text
 from app.whatsapp.provider import InstanceHealth, ProviderError
 
 logger = structlog.get_logger(__name__)
@@ -300,3 +307,67 @@ async def test_alert(db: Annotated[AsyncSession, Depends(get_db)]) -> TestAlertR
     if not enabled:
         return TestAlertResponse(queued=True, will_send=False, reason="alerts_off")
     return TestAlertResponse(queued=True, will_send=True, reason=None)
+
+
+@router.get("/whatsapp-groups", response_model=WhatsAppGroupsResponse)
+async def whatsapp_groups(request: Request) -> WhatsAppGroupsResponse:
+    """Groups the bot's number is in. One free GREEN-API request, made
+    only when the owner asks for the list."""
+    settings = get_app_settings(request)
+    if not settings.green_api_id_instance or not settings.green_api_token:
+        return WhatsAppGroupsResponse(ok=False)
+    provider = GreenApiProvider(settings)
+    try:
+        groups = await provider.list_groups()
+    except ProviderError as exc:
+        logger.warning("whatsapp_groups_failed", status_code=exc.status_code)
+        return WhatsAppGroupsResponse(ok=False)
+    finally:
+        await provider.aclose()
+    return WhatsAppGroupsResponse(
+        ok=True,
+        items=[
+            WhatsAppGroupRow(id=group.id, name=group.name or "Без названия")
+            for group in groups
+            if GROUP_ID_RE.fullmatch(group.id)
+        ],
+    )
+
+
+@router.post("/test-manager-group", response_model=TestGroupResponse)
+async def test_manager_group(
+    request: Request,
+    user: Annotated[AdminUser, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> TestGroupResponse:
+    """Write one message to the SAVED group, over the same transport the
+    real requests use. Once a minute at most: the id is the minute."""
+    group_id = str(await get_setting(db, app_settings.MANAGER_GROUP_ID) or "")
+    if not group_id:
+        return TestGroupResponse(queued=False, reason="no_group")
+    if get_app_settings(request).dry_run:
+        return TestGroupResponse(queued=False, reason="dry_run")
+    instance = await _active_instance(db)
+    if instance is None:
+        return TestGroupResponse(queued=False, reason="no_instance")
+    minute = f"{datetime.now(UTC):%Y-%m-%dT%H:%M}"
+    created = await enqueue_text(
+        db,
+        instance.id,
+        group_id,
+        TEST_TEXT,
+        uuid.uuid5(uuid.NAMESPACE_URL, f"manager-group-test:{group_id}:{minute}"),
+        f"manager-group-test:{minute}",
+        purpose=MANAGER_PURPOSE,
+    )
+    await record_audit(
+        db,
+        action="system.manager_group_tested",
+        actor_user_id=user.id,
+        entity_type="setting",
+        entity_id=app_settings.MANAGER_GROUP_ID,
+        ip=client_ip(request),
+        correlation_id=getattr(request.state, "correlation_id", None),
+    )
+    await db.commit()
+    return TestGroupResponse(queued=created, reason=None if created else "already_queued")

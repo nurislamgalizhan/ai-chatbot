@@ -39,6 +39,7 @@ from app.services.chat_modes import resume_expired_pauses
 from app.services.generation import GenerationDeps
 from app.services.inbox_processing import process_inbound_batch, reconcile_outbox
 from app.services.kb_indexing import process_pending_documents
+from app.services.manager_requests import ManagerNotifier
 from app.services.media_processing import MediaDeps, MediaProcessor
 from app.services.monitoring import check_and_alert, check_provider
 from app.services.retention import run_retention
@@ -81,6 +82,9 @@ _RETENTION_INTERVAL_SECONDS = 6 * 3600.0
 # channel — but a failed send backs off on its own schedule.
 _ALERT_INTERVAL_SECONDS = 20.0
 _MONITORING_INTERVAL_SECONDS = 300.0
+# How soon the managers' group hears about a customer; its spacing and
+# hourly ceiling live in the notifier.
+_MANAGER_INTERVAL_SECONDS = 10.0
 # The provider's own health: four requests against the owner's plan
 # limits, so half-hourly rather than every pass.
 _PROVIDER_CHECK_INTERVAL_SECONDS = 1800.0
@@ -358,6 +362,19 @@ async def _alert_loop(sessionmaker: async_sessionmaker[AsyncSession], stop: asyn
         await _wait(stop, _ALERT_INTERVAL_SECONDS)
 
 
+async def _manager_loop(
+    sessionmaker: async_sessionmaker[AsyncSession], stop: asyncio.Event
+) -> None:
+    """Tell the managers' group about customers who need a person."""
+    notifier = ManagerNotifier(sessionmaker)
+    while not stop.is_set():
+        try:
+            await notifier.dispatch_once()
+        except Exception:
+            logger.exception("manager_loop_error")
+        await _wait(stop, _MANAGER_INTERVAL_SECONDS)
+
+
 async def _monitoring_loop(
     settings: Settings,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -473,6 +490,7 @@ async def run() -> None:  # noqa: PLR0915 - one wiring block per loop; splitting
             group.create_task(_media_retention_loop(settings, sessionmaker, stop))
             group.create_task(_retention_loop(sessionmaker, stop))
             group.create_task(_alert_loop(sessionmaker, stop))
+            group.create_task(_manager_loop(sessionmaker, stop))
             group.create_task(_monitoring_loop(settings, sessionmaker, provider, stop))
     finally:
         if provider is not None:

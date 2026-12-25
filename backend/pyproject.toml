@@ -29,7 +29,8 @@ dependencies = [
     # Both are pure-Python/wheel deps — no ffmpeg or system binaries on the
     # VPS, and duration is read locally so it costs nothing to reject a
     # too-long voice message BEFORE the paid transcription call.
-    "pillow>=10.3",
+    # 13.0 fixes heap overflows and a memory DoS reachable from a photo.
+    "pillow>=13.0",
     "mutagen>=1.47",
     # The organization's wall clock. `zoneinfo` reads the SYSTEM
     # timezone database, which a slim image may not carry; without it

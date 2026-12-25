@@ -43,7 +43,8 @@ def _enum(enum_cls: type, name: str) -> SAEnum:
 
 class Chat(Base):
     """One private WhatsApp conversation. Group chats never get a row
-    (owner decision: the bot neither reads nor writes in groups)."""
+    (owner decision: the bot does not read groups; the one group it writes
+    to is the managers' — see `ManagerRequest`)."""
 
     __tablename__ = "chats"
 
@@ -183,3 +184,27 @@ class ChatTag(Base):
     tag_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
     )
+
+
+class ManagerRequest(Base):
+    """One customer message that needs a person, for the managers' group.
+
+    UNIQUE (chat_id, trigger_message_id, reason) is the dedup: a retried
+    pipeline pass cannot announce the same message twice. The customer's
+    text is NOT copied here — it is read from `messages` when sending.
+    """
+
+    __tablename__ = "manager_requests"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("chats.id", ondelete="CASCADE"))
+    trigger_message_id: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(Text)
+    # pending -> queued -> sent; not delivered -> pending again;
+    # answered, expired, muted -> skipped (see last_error)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    not_before: Mapped[datetime] = mapped_column(server_default=func.now())
+    outbound_message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    handled_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())

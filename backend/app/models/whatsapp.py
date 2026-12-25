@@ -88,7 +88,7 @@ class WaOutbox(Base):
     outbound_message_id: Mapped[uuid.UUID] = mapped_column(Uuid)
     wa_chat_id: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(Text, server_default=text("'text'"))  # text|file
-    #: customer | alert. An alert is for the OWNER's own number: DRY_RUN
+    #: customer | alert | manager. An alert is for the OWNER's own number: DRY_RUN
     #: silences the customer channel, never the alarm bell.
     purpose: Mapped[str] = mapped_column(Text, server_default=text("'customer'"))
     #: The customer message this send quotes (provider id), if any.
