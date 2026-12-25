@@ -56,7 +56,12 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - name: No secrets or PII in the bundle
         run: |
-          ! grep -rEi "(api[_-]?key|secret|password_hash|BEGIN [A-Z]+ PRIVATE KEY)" dist/assets/ || (echo "suspicious string in bundle" && exit 1)
+          # React names one of its own fields __SECRET_INTERNALS_…: it is
+          # removed from the text, not the file from the check.
+          if cat dist/assets/* | sed 's/__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED//g' \
+              | grep -aEio "(api[_-]?key|secret|password_hash|BEGIN [A-Z]+ PRIVATE KEY)"; then
+            echo "suspicious string in bundle"; exit 1
+          fi
 
   security:
     runs-on: ubuntu-latest
@@ -69,7 +74,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@0.24.0
+        # By commit, not by tag: this action's tags have been rewritten
+        # by an attacker before (March 2026), and 0.24.0 no longer exists.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
