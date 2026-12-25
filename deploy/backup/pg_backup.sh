@@ -140,10 +140,12 @@ size_bytes="$(wc -c < "$target" | tr -d ' ')"
 # stopped and alert the owner.
 # The file name is passed as a psql VARIABLE and quoted by psql itself,
 # so nothing from the filesystem can be interpreted as SQL.
-$COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -q \
-    -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-    -v "dumpfile=$(basename "$target")" -v "bytes=$size_bytes" -v "kept=$kept" \
-    -c "INSERT INTO system_events (level, component, event, detail) VALUES ('info', 'backup', 'backup_completed', jsonb_build_object('file', :'dumpfile', 'size_bytes', :bytes::bigint, 'kept', :kept::int));" \
+# The statement comes on stdin: psql substitutes variables there and NOT
+# in `-c`, where this line was a syntax error every single time.
+printf '%s\n' "INSERT INTO system_events (level, component, event, detail) VALUES ('info', 'backup', 'backup_completed', jsonb_build_object('file', :'dumpfile', 'size_bytes', :bytes::bigint, 'kept', :kept::int));" \
+    | $COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -q \
+        -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+        -v "dumpfile=$(basename "$target")" -v "bytes=$size_bytes" -v "kept=$kept" \
     || log "WARNING: dump is fine, but recording it in the database failed"
 
 log "done; $kept dumps kept"

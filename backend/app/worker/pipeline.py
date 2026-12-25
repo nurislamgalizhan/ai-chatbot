@@ -32,6 +32,7 @@ from app.models.enums import (
     AnswerSource,
     AttentionReason,
     CallType,
+    ChatMode,
     KbLanguage,
     LastActor,
     MediaType,
@@ -40,14 +41,14 @@ from app.models.enums import (
     MsgState,
 )
 from app.security import rate_limit
-from app.services import app_settings
+from app.services import app_settings, manager_requests
 from app.services.agent import get_active_instruction
 from app.services.alerts import hour_bucket, record_alert
 from app.services.app_settings import get_setting
 from app.services.chat_memory import remember, snapshot
 from app.services.chat_modes import ai_allowed
 from app.services.chats import set_attention
-from app.services.escalation import escalation_reason
+from app.services.escalation import BOOKING, escalation_reason, promises_manager
 from app.services.generation import (
     GenerationInput,
     compose_service_reply,
@@ -383,6 +384,9 @@ class AiPipeline:
                 await set_attention(
                     db, chat, AttentionReason.PROCESSING_ERROR, claim.correlation_id
                 )
+                await manager_requests.request_manager(
+                    db, chat.id, manager_requests.FAILED, claim.message_ids[-1]
+                )
             db.add(
                 SystemEvent(
                     level="error",
@@ -441,16 +445,27 @@ class AiPipeline:
             # are ingested "now" and created_at would make them look fresh.
             cutoff = now - timedelta(minutes=max_age_minutes)
             fresh: list[Message] = []
-            stale_found = False
+            stale_id: int | None = None
             for message in messages:
                 if (message.sent_at or message.created_at) < cutoff:
                     message.state = MsgState.IGNORED
                     message.error_code = "stale"
-                    stale_found = True
+                    stale_id = message.id
                 else:
                     fresh.append(message)
-            if stale_found:
+            if stale_id is not None:
                 await set_attention(db, chat, AttentionReason.HANDOFF)
+                # Only where the bot was supposed to answer: a chat a
+                # manager has taken over is already being looked after.
+                # The emergency switch does not count — nobody took over.
+                if chat.mode is ChatMode.AUTO_AI:
+                    await manager_requests.request_manager(
+                        db,
+                        chat_id,
+                        manager_requests.MISSED,
+                        stale_id,
+                        delay=manager_requests.MISSED_DELAY,
+                    )
 
             # 2. Media. Voice and images arrive here already turned into
             # text by the media processor (phase 7) and are answered like
@@ -502,6 +517,14 @@ class AiPipeline:
                 await set_attention(db, chat, AttentionReason.HANDOFF)
                 if ai_allowed(chat, emergency_off=emergency_off):
                     media_ack = await self._plan_media_ack(db, chat, media_messages)
+                if chat.mode is ChatMode.AUTO_AI:
+                    only_content = all(m.media_type is MediaType.OTHER for m in media_messages)
+                    await manager_requests.request_manager(
+                        db,
+                        chat_id,
+                        manager_requests.UNSUPPORTED if only_content else manager_requests.FILE,
+                        media_messages[-1].id,
+                    )
             if not text_messages:
                 await db.commit()
                 return _ClaimResult(media_ack=media_ack)
@@ -511,6 +534,13 @@ class AiPipeline:
                 for message in text_messages:
                     message.state = MsgState.HANDED_TO_HUMAN
                     message.error_code = "ai_off"
+                if chat.mode is ChatMode.AUTO_AI:
+                    # Stopped by the emergency switch, not taken over:
+                    # nobody is looking at this customer.
+                    await set_attention(db, chat, AttentionReason.HANDOFF)
+                    await manager_requests.request_manager(
+                        db, chat_id, manager_requests.BOT_OFF, text_messages[-1].id
+                    )
                 await db.commit()
                 return _ClaimResult(media_ack=media_ack)
 
@@ -537,6 +567,9 @@ class AiPipeline:
                 # «требует внимания» and a customer who repeated himself
                 # because the bot was slow is simply dropped.
                 await set_attention(db, chat, AttentionReason.HANDOFF)
+                await manager_requests.request_manager(
+                    db, chat_id, manager_requests.SPAM, text_messages[-1].id
+                )
                 await db.commit()
                 return _ClaimResult(media_ack=media_ack)
 
@@ -669,7 +702,7 @@ class AiPipeline:
 
     # ------------------------------ persist -----------------------------
 
-    async def _persist(self, claim: _Claim, outcome: GenerationOutcome) -> None:  # noqa: PLR0912 - one branch per outcome kind
+    async def _persist(self, claim: _Claim, outcome: GenerationOutcome) -> None:  # noqa: PLR0912, PLR0915 - one branch per outcome kind
         now = datetime.now(UTC)
         async with self._deps.sessionmaker() as db:
             chat = await db.get(Chat, claim.chat_id, with_for_update=True)
@@ -740,12 +773,20 @@ class AiPipeline:
                 # or a booking is recognised HERE, from the customer's own
                 # words, or the manager would never learn about it.
                 escalation = escalation_reason(claim.generation_input.question)
+                # …and what the bot itself promised in this very reply.
+                promised = promises_manager(outcome.text)
                 if outcome.kind == "blocked_limit":
                     await set_attention(
                         db, chat, AttentionReason.BLOCKED_BY_LIMIT, claim.correlation_id
                     )
-                elif outcome.handoff or outcome.kind == "no_data" or escalation is not None:
+                elif (
+                    outcome.handoff
+                    or outcome.kind == "no_data"
+                    or escalation is not None
+                    or promised
+                ):
                     await set_attention(db, chat, AttentionReason.HANDOFF, claim.correlation_id)
+                await self._call_manager(db, claim, outcome, escalation, promised=promised)
                 await remember(
                     db,
                     claim.chat_id,
@@ -791,7 +832,39 @@ class AiPipeline:
                 await set_attention(
                     db, chat, AttentionReason.PROCESSING_ERROR, claim.correlation_id
                 )
+                await manager_requests.request_manager(
+                    db, claim.chat_id, manager_requests.FAILED, claim.message_ids[-1]
+                )
             await db.commit()
+
+    async def _call_manager(
+        self,
+        db: AsyncSession,
+        claim: _Claim,
+        outcome: GenerationOutcome,
+        escalation: str | None,
+        *,
+        promised: bool,
+    ) -> None:
+        """One reason per answered batch, the most concrete one first."""
+        delay: timedelta | None = None
+        if outcome.kind == "blocked_limit":
+            reason = manager_requests.LIMIT
+        elif escalation is not None:
+            reason = escalation
+            if escalation == BOOKING and not promised:
+                # The bot is still asking for the date and the number of
+                # people; the details arrive in the next messages.
+                delay = manager_requests.BOOKING_DELAY
+        elif outcome.handoff:
+            reason = manager_requests.NO_ANSWER
+        elif promised:
+            reason = manager_requests.PROMISED
+        else:
+            return
+        await manager_requests.request_manager(
+            db, claim.chat_id, reason, claim.message_ids[-1], delay=delay
+        )
 
     def _max_retries(self) -> int:
         return self._deps.settings.retry_max_attempts
@@ -998,6 +1071,9 @@ class AiPipeline:
                             message.next_attempt_at = None
                             await set_attention(
                                 db, chat, AttentionReason.PROCESSING_ERROR, correlation_id
+                            )
+                            await manager_requests.request_manager(
+                                db, chat.id, manager_requests.FAILED, message.id
                             )
                         else:
                             message.state = MsgState.QUEUED

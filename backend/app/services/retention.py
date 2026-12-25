@@ -33,6 +33,7 @@ from app.models import (
     InboundNotification,
     KbFaqMiss,
     LoginChallenge,
+    ManagerRequest,
     MediaJob,
     SemanticCacheEntry,
     SystemEvent,
@@ -243,6 +244,12 @@ async def run_retention(sessionmaker: async_sessionmaker[AsyncSession]) -> Reten
         model=MediaJob,
         where=(MediaJob.state.in_(TERMINAL_MEDIA_STATES))
         & (MediaJob.created_at < now - timedelta(days=transport_days)),
+    )
+    counts["manager_requests"] = await _delete_batched(
+        sessionmaker,
+        model=ManagerRequest,
+        where=(ManagerRequest.status.in_(("sent", "skipped")))
+        & (ManagerRequest.created_at < now - timedelta(days=transport_days)),
     )
     # Auth state: an expired session or challenge grants nothing, and
     # keeping the IP/user-agent of a login from last spring is data we

@@ -152,6 +152,19 @@ def test_exif_is_applied_then_stripped() -> None:
         assert result.size == (200, 400)
 
 
+def test_only_the_formats_whatsapp_sends_are_decoded() -> None:
+    """A "photo" that is really a TIFF must not reach the TIFF parser."""
+    for accepted in ("JPEG", "PNG", "WEBP", "MPO"):
+        buffer = io.BytesIO()
+        Image.new("RGB", (40, 40), "red").save(buffer, accepted)
+        assert prepare_image(buffer.getvalue())
+    for refused in ("TIFF", "BMP", "GIF", "ICO"):
+        buffer = io.BytesIO()
+        Image.new("RGB", (40, 40), "red").save(buffer, refused)
+        with pytest.raises(ImageError):
+            prepare_image(buffer.getvalue())
+
+
 def test_garbage_bytes_are_rejected() -> None:
     with pytest.raises(ImageError):
         prepare_image(b"this is not an image")

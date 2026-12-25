@@ -52,6 +52,7 @@ from app.models.enums import (
     AnswerSource,
     AttentionReason,
     CallType,
+    ChatMode,
     KbLanguage,
     MediaJobState,
     MediaType,
@@ -59,11 +60,12 @@ from app.models.enums import (
     MsgSource,
     MsgState,
 )
-from app.services import app_settings, budget
+from app.services import app_settings, budget, manager_requests
 from app.services.agent import get_active_instruction
 from app.services.app_settings import get_setting
 from app.services.chat_modes import ai_allowed
 from app.services.chats import set_attention
+from app.services.escalation import promises_manager
 from app.services.kb_text import detect_language
 from app.services.pricing import (
     PricingError,
@@ -422,6 +424,14 @@ class MediaProcessor:
                 message.state = MsgState.IGNORED
                 message.error_code = "stale"
                 await set_attention(db, chat, AttentionReason.HANDOFF)
+                if chat.mode is ChatMode.AUTO_AI:
+                    await manager_requests.request_manager(
+                        db,
+                        chat.id,
+                        manager_requests.MISSED,
+                        message.id,
+                        delay=manager_requests.MISSED_DELAY,
+                    )
                 await self._close_job(db, job, MediaJobState.REFUSED, "stale")
                 await db.commit()
                 return "stale"
@@ -430,6 +440,11 @@ class MediaProcessor:
             if not ai_allowed(chat, emergency_off=limits.emergency_off):
                 message.state = MsgState.HANDED_TO_HUMAN
                 message.error_code = "ai_off"
+                if chat.mode is ChatMode.AUTO_AI:
+                    await set_attention(db, chat, AttentionReason.HANDOFF)
+                    await manager_requests.request_manager(
+                        db, chat.id, manager_requests.BOT_OFF, message.id
+                    )
                 await self._close_job(db, job, MediaJobState.REFUSED, "ai_off")
                 await db.commit()
                 return "ai_off"
@@ -786,7 +801,7 @@ class MediaProcessor:
                     await db.delete(call)
             await db.commit()
 
-    async def _finish_paid(
+    async def _finish_paid(  # noqa: PLR0915 - one transaction, kept in one place
         self,
         job: _Job,
         *,
@@ -853,6 +868,9 @@ class MediaProcessor:
                 chat.total_cost_usd = chat.total_cost_usd + cost_usd
                 if not clean:
                     await set_attention(db, chat, AttentionReason.HANDOFF, job.correlation_id)
+                    await manager_requests.request_manager(
+                        db, chat.id, manager_requests.VOICE_UNCLEAR, job.message_id
+                    )
             await db.commit()
         await budget.settle(
             self._deps.sessionmaker, sub_correlation=sub_correlation, actual_usd=cost_usd
@@ -920,6 +938,13 @@ class MediaProcessor:
             message.state = MsgState.HANDED_TO_HUMAN
             message.error_code = error_code
             await set_attention(db, chat, AttentionReason.HANDOFF, job.correlation_id)
+            if template != "audio_too_long":
+                # That one asks the customer to resend it shorter: the
+                # conversation is still the bot's — see below for when
+                # that is not what the customer was told.
+                await manager_requests.request_manager(
+                    db, chat.id, manager_requests.FILE, message.id
+                )
             await db.commit()
 
         # Said BEFORE the job is closed: while it is open the AI pipeline
@@ -927,8 +952,12 @@ class MediaProcessor:
         # later text message before hearing about the file. A crash here
         # is safe — the reply is idempotent by outbound id, and the lease
         # brings the job back.
-        await self._send_service_reply(job, template)
+        asked_to_resend = await self._send_service_reply(job, template)
         async with self._deps.sessionmaker() as db:
+            if template == "audio_too_long" and not asked_to_resend:
+                await manager_requests.request_manager(
+                    db, job.chat_id, manager_requests.FILE, job.message_id
+                )
             await self._close_job(db, job, MediaJobState.REFUSED, error_code)
             await db.commit()
         logger.info("media_refused", message_id=job.message_id, error_code=error_code)
@@ -974,6 +1003,9 @@ class MediaProcessor:
                 message.state = MsgState.HANDED_TO_HUMAN
                 message.error_code = error_code
                 await set_attention(db, chat, AttentionReason.PROCESSING_ERROR, job.correlation_id)
+                await manager_requests.request_manager(
+                    db, chat.id, manager_requests.FILE, message.id
+                )
                 terminal = True
             if terminal:
                 # Leave the job open until the customer has been told, so
@@ -993,13 +1025,17 @@ class MediaProcessor:
     async def _said_recently(self, chat_id: int) -> bool:
         return await said_about_a_file_recently(self._deps.sessionmaker, chat_id)
 
-    async def _send_service_reply(self, job: _Job, reason: str) -> None:
+    async def _send_service_reply(self, job: _Job, reason: str) -> bool:
         """Tell the customer what happened with their file.
 
         The wording comes from the model (owner decision 2026-09-11: no
         canned templates), so it is composed in its OWN step, never
         while a transaction is open. Idempotent through the
         deterministic outbound id: a repeat cannot double-send.
+
+        Returns True when the customer was told something that leaves the
+        next step to them — not silence, and not «передал менеджеру»,
+        which is what the safety net says when the model is unavailable.
         """
         from app.services.generation import GenerationDeps, compose_service_reply  # noqa: PLC0415
         from app.whatsapp.outbox import enqueue_text  # noqa: PLC0415 - import cycle
@@ -1010,7 +1046,7 @@ class MediaProcessor:
             instruction = await get_active_instruction(db)
             style = instruction.style if instruction else None
         if chat is None:
-            return
+            return False
 
         language = (await self._job_language(job)) or KbLanguage.RU
         correlation_id = f"{job.correlation_id}:reply"
@@ -1018,11 +1054,13 @@ class MediaProcessor:
         async with self._deps.sessionmaker() as db:
             already = (
                 await db.execute(
-                    select(Message.id).where(Message.outbound_message_id == outbound_id)
+                    select(Message.body).where(Message.outbound_message_id == outbound_id)
                 )
             ).scalar_one_or_none()
         if already is not None:
-            return  # this refusal was answered — do not pay to say it twice
+            return not promises_manager(
+                already
+            )  # this refusal was answered — do not pay to say it twice
 
         if await self._said_recently(job.chat_id):
             # The customer was already told about a file minutes ago and
@@ -1030,7 +1068,7 @@ class MediaProcessor:
             # same sentence again costs money per file and reads as spam
             # to the customer — a photo flood must not buy twenty of them.
             logger.info("media_reply_suppressed", chat_id=job.chat_id)
-            return
+            return False
 
         reply = await compose_service_reply(
             GenerationDeps(
@@ -1066,6 +1104,7 @@ class MediaProcessor:
                 db, chat.instance_id, chat.wa_chat_id, reply.text, outbound_id, correlation_id
             )
             await db.commit()
+        return not promises_manager(reply.text)
 
 
 async def said_about_a_file_recently(

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { ApiError } from "../api/client";
 import Icon from "../components/icons";
+import { getWhatsAppGroups, sendTestToManagerGroup } from "../api/system";
 import {
   getLimits,
   type LimitsSettings,
@@ -117,6 +118,111 @@ function NumberField({
       )}
       {hint && <span className="muted">{hint}</span>}
     </label>
+  );
+}
+
+const TEST_GROUP_RESULT: Record<string, string> = {
+  no_group: "Сначала выберите группу и сохраните настройки.",
+  dry_run: "Включён режим приёмки: бот ничего не отправляет, и в группу тоже.",
+  no_instance: "WhatsApp ещё не подключён.",
+  already_queued: "Проверочное сообщение уже отправлено. Повторить можно через минуту.",
+};
+
+/* The managers do not use the panel, so requests for a person go to
+ * their WhatsApp group. The list comes from GREEN-API and is loaded only
+ * on demand: opening this page must not spend the owner's plan limits. */
+function ManagerGroupSection({
+  groupId,
+  groupName,
+  savedGroupId,
+  onChange,
+}: {
+  groupId: string;
+  groupName: string;
+  savedGroupId: string;
+  onChange: (id: string, name: string) => void;
+}) {
+  const groups = useQuery({
+    queryKey: ["whatsapp-groups"],
+    queryFn: getWhatsAppGroups,
+    enabled: false,
+    retry: false,
+  });
+  const test = useMutation({ mutationFn: sendTestToManagerGroup });
+  const loaded = groups.data?.ok ? groups.data.items : [];
+  const options =
+    groupId && !loaded.some((g) => g.id === groupId)
+      ? [{ id: groupId, name: groupName || groupId }, ...loaded]
+      : loaded;
+  const failed = groups.isError || groups.data?.ok === false;
+  return (
+    <section className="card">
+      <h2>Группа администраторов</h2>
+      <p className="muted">
+        Когда клиенту нужен человек, бот пишет в эту группу WhatsApp: кто
+        обратился, что спрашивает и почему бот не справился сам. Если
+        администратор уже ответил клиенту с телефона, бот группу не беспокоит.
+      </p>
+      <label className="limit-field">
+        <span>Куда писать</span>
+        <select
+          value={groupId}
+          onChange={(e) =>
+            onChange(
+              e.target.value,
+              options.find((g) => g.id === e.target.value)?.name ?? "",
+            )
+          }
+        >
+          <option value="">Никуда не писать</option>
+          {options.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.name}
+            </option>
+          ))}
+        </select>
+        <span className="muted">
+          В списке — группы, где состоит номер бота. Отвечать клиенту нужно в его
+          личном чате: сообщения из группы бот не читает.
+        </span>
+      </label>
+      <div className="filter-chips">
+        <button
+          type="button"
+          disabled={groups.isFetching}
+          onClick={() => void groups.refetch()}
+        >
+          {groups.isFetching ? "Загружаю…" : "Показать мои группы"}
+        </button>
+        <button
+          type="button"
+          disabled={test.isPending || !savedGroupId || groupId !== savedGroupId}
+          title={
+            groupId !== savedGroupId ? "Сначала сохраните настройки" : undefined
+          }
+          onClick={() => test.mutate()}
+        >
+          Отправить проверочное сообщение
+        </button>
+      </div>
+      {failed && (
+        <div className="error">
+          Не удалось получить список групп. Проверьте подключение WhatsApp в
+          разделе «Система».
+        </div>
+      )}
+      {groups.data?.ok && loaded.length === 0 && (
+        <p className="muted">Номер бота не состоит ни в одной группе.</p>
+      )}
+      {test.isError && <div className="error">Не удалось отправить</div>}
+      {test.data && (
+        <p className="muted">
+          {test.data.queued
+            ? "Отправляю — сообщение появится в группе через несколько секунд."
+            : (TEST_GROUP_RESULT[test.data.reason ?? ""] ?? "Не отправлено.")}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -532,6 +638,15 @@ export default function LimitsPage() {
           </span>
         </label>
       </section>
+
+      <ManagerGroupSection
+        groupId={form.manager_group_id}
+        groupName={form.manager_group_name}
+        savedGroupId={data.settings.manager_group_id}
+        onChange={(id, name) =>
+          update({ manager_group_id: id, manager_group_name: name })
+        }
+      />
 
       <section className="card">
         <h2>Оповещения в WhatsApp</h2>

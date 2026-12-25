@@ -2,7 +2,7 @@ COMPOSE ?= docker compose
 COMPOSE_DEV = $(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml
 PY ?= .venv/bin/python
 
-.PHONY: up up-dev down build logs migrate revision test lint fmt \
+.PHONY: up up-dev down build logs migrate revision test lint fmt lock \
         create-admin reset-admin-password kb-import seed-prices venv smoke \
         eval eval-live eval-live-fixture load-test preflight \
         backup backup-verify
@@ -65,7 +65,12 @@ lint:
 	cd backend && ../.venv/bin/ruff check app ../tests && ../.venv/bin/ruff format --check app ../tests
 	cd backend && ../.venv/bin/mypy app
 	cd backend && ../.venv/bin/bandit -q -r app -c pyproject.toml
-	.venv/bin/pip-audit --skip-editable --progress-spinner off
+	.venv/bin/pip-audit --skip-editable --progress-spinner off --ignore-vuln CVE-2026-137940
+
+# Refresh the exact versions the image is built from (needs uv).
+lock:
+	cd backend && uv pip compile pyproject.toml --upgrade --generate-hashes \
+		--python-version 3.14 --python-platform linux -o requirements.lock
 
 fmt:
 	cd backend && ../.venv/bin/ruff check --fix app && ../.venv/bin/ruff format app

@@ -140,7 +140,10 @@ export default function Layout() {
             )}
           </div>
         </header>
-        <main className={pathname === "/" ? "page page--full" : "page"}>
+        {/* The chat page scrolls INSIDE its panes; every other page scrolls
+            as a whole. Tied to the route by mistake once: when chats moved
+            from "/" to "/chats" the whole page began to scroll with them. */}
+        <main className={pathname === "/chats" ? "page page--full" : "page"}>
           <Outlet />
         </main>
       </div>

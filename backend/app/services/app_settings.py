@@ -125,6 +125,10 @@ PROVIDER_QUEUE_ALERT_DEPTH = "provider_queue_alert_depth"
 # are visible in «Система».
 ALERT_PHONE = "alert_phone"
 ALERTS_ENABLED = "alerts_enabled"
+# The managers' WhatsApp group («…@g.us») that hears about customers who
+# need a person. Empty = off. The name is only for showing in the panel.
+MANAGER_GROUP_ID = "manager_group_id"
+MANAGER_GROUP_NAME = "manager_group_name"
 # Disk fill level that makes the worker alert the owner (SPEC: >85%).
 DISK_ALERT_PERCENT = "disk_alert_percent"
 # Queue depth that means the bot is falling behind, not merely busy.
@@ -188,6 +192,8 @@ DEFAULTS: dict[str, Any] = {
     PROVIDER_QUEUE_ALERT_DEPTH: 20,
     ALERT_PHONE: "",
     ALERTS_ENABLED: True,
+    MANAGER_GROUP_ID: "",
+    MANAGER_GROUP_NAME: "",
     DISK_ALERT_PERCENT: 85,
     QUEUE_ALERT_DEPTH: 50,
     BACKUP_STALE_HOURS: 36,

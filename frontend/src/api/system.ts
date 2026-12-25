@@ -110,6 +110,18 @@ export const sendTestAlert = () =>
     "/api/system/test-alert",
   );
 
+export const getWhatsAppGroups = () =>
+  api<{ ok: boolean; items: { id: string; name: string }[] }>(
+    "GET",
+    "/api/system/whatsapp-groups",
+  );
+
+export const sendTestToManagerGroup = () =>
+  api<{ queued: boolean; reason: string | null }>(
+    "POST",
+    "/api/system/test-manager-group",
+  );
+
 export const getJournal = (action: string, cursor?: number) =>
   api<{ items: AuditRow[]; next_cursor: number | null }>(
     "GET",

@@ -110,6 +110,21 @@ class ConnectionCheckResponse(BaseModel):
     problems: list[str] = Field(default_factory=list)
 
 
+class WhatsAppGroupRow(BaseModel):
+    id: str
+    name: str
+
+
+class WhatsAppGroupsResponse(BaseModel):
+    ok: bool
+    items: list[WhatsAppGroupRow] = Field(default_factory=list)
+
+
+class TestGroupResponse(BaseModel):
+    queued: bool
+    reason: str | None = None
+
+
 class AuditRow(BaseModel):
     id: int
     action: str

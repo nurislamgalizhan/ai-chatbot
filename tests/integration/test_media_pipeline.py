@@ -309,6 +309,33 @@ async def test_terms_and_language_are_passed_to_transcription(media_env) -> None
 # --------------------------- free refusals ------------------------------
 
 
+@pytest.mark.parametrize("model_available", [True, False])
+async def test_a_too_long_voice_calls_a_manager_only_when_one_was_promised(
+    media_env, model_available: bool
+) -> None:
+    """«Пришлите покороче» leaves the next step to the customer; the
+    safety net says «передал менеджеру» — and then somebody must know."""
+    from app.models import ManagerRequest
+
+    maker = media_env["maker"]
+    async with maker() as db, db.begin():
+        await set_setting(db, app_settings.MANAGER_GROUP_ID, "120363000000000001@g.us")
+    media_env["download"].payload = make_wav(200.0)
+    media_env["chat_provider"].script = [
+        make_result("Пришлите, пожалуйста, сообщение покороче.", input_tokens=200)
+        if model_available
+        else ChatError("chat_failed:500", retryable=False)
+    ]
+    chat_id = await make_chat(maker, media_env["instance_pk"])
+    message_id = await add_media_message(maker, chat_id)
+
+    await media_env["processor"].run_once()
+
+    async with maker() as db:
+        asked = (await db.execute(select(ManagerRequest.trigger_message_id))).scalars().all()
+    assert asked == ([] if model_available else [message_id])
+
+
 async def test_too_long_voice_is_refused_before_paying(media_env) -> None:
     """The duration is measured locally, so the refusal costs nothing —
     and the customer gets the owner's template, not silence."""

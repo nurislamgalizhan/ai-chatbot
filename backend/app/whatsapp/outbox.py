@@ -36,6 +36,11 @@ logger = structlog.get_logger(__name__)
 _FLUSH_BATCH_SIZE = 10
 #: wa_outbox.purpose for messages addressed to the owner, not a customer.
 ALERT_PURPOSE = "alert"
+#: Requests for a person, addressed to the managers' group. Muted by
+#: DRY_RUN like the customer channel it reports on, but retried like an
+#: alert: it must arrive even after a provider outage.
+MANAGER_PURPOSE = "manager"
+_INTERNAL_PURPOSES = frozenset({ALERT_PURPOSE, MANAGER_PURPOSE})
 #: 1, 2, 4, 8, 16 minutes: an alert survives a provider outage instead of
 #: exhausting its attempts while the outage is still going on.
 _ALERT_BACKOFF_BASE_SECONDS = 60
@@ -82,7 +87,7 @@ async def enqueue_text(
 
 def _backoff(settings: Settings, retry_count: int, *, purpose: str = "customer") -> timedelta:
     base = settings.outbox_retry_base_seconds * (2**retry_count)
-    if purpose == ALERT_PURPOSE:
+    if purpose in _INTERNAL_PURPOSES:
         # An alert is not time-critical to the second, but it IS the
         # message that must eventually arrive: a customer reply is
         # pointless an hour late, while "your bot has been silent since
@@ -211,7 +216,9 @@ class OutboxFlusher:
                     # settings, read once per flusher (see `refresh`):
                     # a per-message settings query would put a database
                     # round-trip on the send path.
-                    typing_time_ms=self._typing_time_ms if row.purpose != ALERT_PURPOSE else None,
+                    typing_time_ms=(
+                        None if row.purpose in _INTERNAL_PURPOSES else self._typing_time_ms
+                    ),
                     link_preview=self._link_preview,
                 )
         except ProviderError as exc:
@@ -229,7 +236,7 @@ class OutboxFlusher:
         row.error_code = code
         max_attempts = (
             _ALERT_MAX_ATTEMPTS
-            if row.purpose == ALERT_PURPOSE
+            if row.purpose in _INTERNAL_PURPOSES
             else self._settings.retry_max_attempts
         )
         exhausted = row.retry_count >= max_attempts

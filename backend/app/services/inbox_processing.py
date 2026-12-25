@@ -36,6 +36,11 @@ from app.services.chats import (
     upsert_chat_for_incoming,
     upsert_chat_for_outgoing,
 )
+from app.services.manager_requests import (
+    UNDELIVERED,
+    group_message_undelivered,
+    request_manager,
+)
 from app.services.media_processing import enqueue_media_job
 from app.services.wa_payload import parse_message, phone_from_wa_chat_id
 from app.whatsapp.classify import Kind, classify
@@ -470,6 +475,8 @@ async def _handle_delivery_status(db: AsyncSession, body: dict[str, Any]) -> Non
         message.delivery_status = status[:50]
     if status not in _FAILED_STATUSES:
         return
+    if message is None and await group_message_undelivered(db, str(id_message)):
+        return
 
     # The answer was written, sent, and never arrived. Nobody would ever
     # notice: the panel used to store the status and show nothing. When
@@ -488,6 +495,8 @@ async def _handle_delivery_status(db: AsyncSession, body: dict[str, Any]) -> Non
             ).scalar_one_or_none()
     if chat is not None:
         await set_attention(db, chat, AttentionReason.PROCESSING_ERROR, correlation_id)
+        if message is not None and message.source is MsgSource.AI:
+            await request_manager(db, chat.id, UNDELIVERED, message.id)
     db.add(
         SystemEvent(
             level="error",
@@ -583,6 +592,8 @@ async def _reconcile_one(db: AsyncSession, message: Message, outbox_row: WaOutbo
     chat = await db.get(Chat, message.chat_id)
     if chat is not None:
         await set_attention(db, chat, AttentionReason.PROCESSING_ERROR, outbox_row.correlation_id)
+        if message.source is MsgSource.AI:
+            await request_manager(db, chat.id, UNDELIVERED, message.id)
     if outbox_row.correlation_id:
         await db.execute(
             update(Message)

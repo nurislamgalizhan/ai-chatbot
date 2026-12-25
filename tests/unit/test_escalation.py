@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.escalation import BOOKING, HUMAN_REQUESTED, escalation_reason
+from app.services.escalation import BOOKING, HUMAN_REQUESTED, escalation_reason, promises_manager
 
 
 @pytest.mark.parametrize(
@@ -53,3 +53,63 @@ def test_requests_for_a_person_or_a_booking_are_recognised(text: str, reason: st
 )
 def test_ordinary_questions_are_not_escalated(text: str) -> None:
     assert escalation_reason(text) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # The bot's own wording, taken from the live installation.
+        "Я передал(а) ваш вопрос менеджеру.",
+        "Файл получен и передан менеджеру на рассмотрение.",
+        "Заявка передана менеджеру:\n• зал, суббота",
+        "Менеджер свяжется с вами в ближайшее время.",
+        "Уточню у администратора.",
+        "Менеджер уточнит наличие поля и свяжется с вами.",
+        "Свободное время нужно уточнить у менеджера.",
+        "Бронирование оформляется по предоплате, наличие проверит менеджер.",
+        "Абонемент стоит 9 000 тенге. Итоговую стоимость уточню у администратора.",
+        "Өтінішіңізді менеджерге жеткіздім — жақын арада сізбен хабарласады.",
+        "Сұрағыңызды менеджерге жолдадым, сізбен байланысады.",
+        "I've passed your message to a manager — they will contact you shortly.",
+        # A condition or a purpose AFTER the promise does not undo it.
+        "Передал(а) ваш вопрос менеджеру, чтобы он уточнил наличие.",
+        "Менеджер свяжется с вами, чтобы подтвердить бронь.",
+        "Чтобы подтвердить бронь, менеджер свяжется с вами.",
+        "Менеджер ответит, если останутся вопросы.",
+        "Передаём ваш вопрос менеджеру.",
+        "Ваш вопрос направлен менеджеру.",
+        "Отправил вашу заявку администратору.",
+        "Свяжусь с менеджером и вернусь к вам.",
+        "Передам ваш вопрос администрации.",
+        "Сұрағыңызды менеджерге жібердім.",
+    ],
+)
+def test_a_promise_to_involve_a_manager_is_recognised(reply: str) -> None:
+    assert promises_manager(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # Offers, conditions and plain information: nobody is waiting yet.
+        "Передать заявку менеджеру?",
+        "Передать эти данные менеджеру после уточнения?",
+        "Для передачи заявки менеджеру уточните, пожалуйста:\n• дату\n• время",
+        "Чтобы передать заявку менеджеру, уточните, пожалуйста: дату и время.",
+        "После этого передам заявку менеджеру.",
+        "Если вопрос срочный, вы можете позвонить администратору.",
+        "Осы ақпаратты менеджерге жіберейін бе?",
+        "Мы работаем с 8:00 до 22:00.",
+        "Наш менеджер работает с 9:00.",
+        "При входе сообщите администратору ваше имя.",
+        "Вы можете уточнить у администратора по телефону.",
+        "Можно уточнить у менеджера.",
+        "Перезвоните администратору после 9:00.",
+        "Чтобы подтвердить бронь у администратора, напишите дату.",
+        "Менеджермен хабарласыңыз.",
+        "Сұрағыңызды менеджерге жіберіңіз.",
+        "",
+    ],
+)
+def test_an_offer_or_information_is_not_a_promise(reply: str) -> None:
+    assert not promises_manager(reply)
