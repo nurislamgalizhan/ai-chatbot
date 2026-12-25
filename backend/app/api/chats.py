@@ -27,7 +27,7 @@ from app.models import (
     Message,
     Tag,
 )
-from app.models.enums import AttentionClearedReason, AttentionReason, ChatMode
+from app.models.enums import AttentionClearedReason, AttentionReason, ChatMode, MsgDirection
 from app.schemas.chats import (
     AiCallDetail,
     AiCallDetailResponse,
@@ -528,6 +528,49 @@ async def detach_tag(
     )
 
 
+async def _call_by_correlation(db: AsyncSession, chat_id: int, message_id: int) -> AiCall | None:
+    """The paid call behind an outgoing message that nothing linked.
+
+    Only the pipeline's main answer gets `ai_calls.message_id` filled
+    in. A SERVICE receipt — «файл передан менеджеру», a refusal, a
+    handoff — is composed by the model too (owner decision 2026-09-11:
+    no canned templates), so it costs money, but its row carries a
+    `chat_id` and no message. The panel therefore found nothing and
+    claimed «модель не вызывалась, расходов нет» about a message that
+    had in fact been paid for.
+
+    The message and the call share a `correlation_id`, and that is the
+    link. Two restrictions keep the fallback from inventing a different
+    lie in the same place:
+
+    * OUTGOING messages only — an incoming customer message shares the
+      correlation of the answer to it, and showing the answer's price
+      on the question would be wrong;
+    * rows with no `message_id` only — a row that already names another
+      message belongs to that message, not to this one.
+    """
+    message = await db.get(Message, message_id)
+    if (
+        message is None
+        or message.chat_id != chat_id
+        or message.direction is not MsgDirection.OUT
+        or not message.correlation_id
+    ):
+        return None
+    return (
+        await db.execute(
+            select(AiCall)
+            .where(
+                AiCall.chat_id == chat_id,
+                AiCall.correlation_id == message.correlation_id,
+                AiCall.message_id.is_(None),
+            )
+            .order_by(AiCall.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
 @router.get("/{chat_id}/messages/{message_id}/ai-call", response_model=AiCallDetailResponse)
 async def message_ai_call(
     chat_id: int,
@@ -546,7 +589,9 @@ async def message_ai_call(
         )
     ).scalar_one_or_none()
     if call is None:
-        # Honest empty state: FAQ/cache/template replies have no paid call.
+        call = await _call_by_correlation(db, chat_id, message_id)
+    if call is None:
+        # Honest empty state: FAQ/cache replies have no paid call.
         return AiCallDetailResponse(found=False)
     chunk_previews: list[dict[str, object]] = []
     if call.rag_chunk_ids:

@@ -44,6 +44,7 @@ const ALERT_STATUS: Record<string, string> = {
   sent: "доставлено",
   failed: "не доставлено",
   skipped: "не отправлено",
+  summarised: "вошло в сводку",
 };
 
 function when(iso: string | null): string {

@@ -133,8 +133,16 @@ class GreenApiProvider(WhatsAppProvider):
         )
         self._download_hosts = settings.media_download_host_list
 
-    def _path(self, method: str) -> str:
-        return f"/waInstance{self._instance_id}/{method}/{self._token}"
+    def _path(self, method: str, suffix: str = "") -> str:
+        """GREEN-API path. The token ALWAYS follows the method name;
+        anything the method needs after it (a receipt id for
+        deleteNotification) goes in `suffix`, AFTER the token — never
+        before it. Passing the receipt as part of `method` put it where
+        the token belongs, so the provider read the digit as the token
+        and returned 401 on every acknowledgement, and the same
+        notification was polled forever."""
+        base = f"/waInstance{self._instance_id}/{method}/{self._token}"
+        return f"{base}/{suffix}" if suffix else base
 
     async def _request(
         self,
@@ -203,7 +211,7 @@ class GreenApiProvider(WhatsAppProvider):
         await self._request(
             "deleteNotification",
             "DELETE",
-            self._path(f"deleteNotification/{receipt_id}"),
+            self._path("deleteNotification", str(receipt_id)),
         )
 
     async def send_text(

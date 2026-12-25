@@ -42,6 +42,19 @@ def _is_public(address: str) -> bool:
     )
 
 
+def host_is_allowed(host: str, allowed_host_suffixes: tuple[str, ...]) -> bool:
+    """Suffix match, exposed so the allowlist can be tested against REAL
+    provider hostnames without a DNS lookup.
+
+    An entry matches the host itself or any subdomain of it, never a
+    host that merely contains it: `green-api.com.evil.example` is a
+    different domain and must be refused.
+    """
+    if not allowed_host_suffixes:
+        return True
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in allowed_host_suffixes)
+
+
 def check_download_url(url: str, allowed_host_suffixes: tuple[str, ...]) -> str:
     """Return the hostname if the URL may be fetched, else raise."""
     parts = urlsplit(url)
@@ -52,10 +65,15 @@ def check_download_url(url: str, allowed_host_suffixes: tuple[str, ...]) -> str:
     if not host:
         msg = "download_rejected:no_host"
         raise DownloadNotAllowedError(msg)
-    if allowed_host_suffixes and not any(
-        host == suffix or host.endswith(f".{suffix}") for suffix in allowed_host_suffixes
-    ):
-        logger.warning("media_download_host_rejected")
+    if not host_is_allowed(host, allowed_host_suffixes):
+        # The HOST is named, everything after it is not. A signed
+        # download URL is a credential and must never reach a log, but
+        # its hostname is the provider's public storage domain — and
+        # without it this warning says only "some url was refused".
+        # Diagnosing one live rejection then costs several rounds of
+        # guessing at the provider's documentation, which is exactly
+        # what it cost the first time.
+        logger.warning("media_download_host_rejected", host=host)
         msg = "download_rejected:host"
         raise DownloadNotAllowedError(msg)
     try:

@@ -124,7 +124,11 @@ async def test_delete_notification_uses_receipt_id() -> None:
     provider = make_provider(handler)
     await provider.delete_notification(42)
     assert seen["method"] == "DELETE"
-    assert seen["path"].endswith("/deleteNotification/42/" + TOKEN) or "42" in seen["path"]
+    # GREEN-API order is deleteNotification/{token}/{receiptId}. The old
+    # assertion checked the reverse AND had an `or "42" in path` escape
+    # hatch, so it passed while the real URL put the receipt where the
+    # token belongs and every acknowledgement 401'd.
+    assert seen["path"].endswith(f"/deleteNotification/{TOKEN}/42")
 
 
 def test_provider_refuses_missing_configuration() -> None:

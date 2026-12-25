@@ -340,7 +340,102 @@ async def test_a_refused_reservation_alerts_even_below_the_thresholds(maker) -> 
     assert "менеджер" in (alerts[0].body or "").lower()
 
 
-def test_alert_text_never_leaks_customer_data() -> None:
+async def _age(maker, older_than: timedelta) -> None:
+    """Push every pending alert back in time."""
+    async with maker() as db, db.begin():
+        rows = (await db.execute(select(AlertNotification))).scalars().all()
+        for row in rows:
+            row.created_at = datetime.now(UTC) - older_than
+
+
+async def test_a_backlog_never_bursts_onto_the_owners_number(maker, migrated_db) -> None:
+    """The incident this ceiling exists for, reproduced.
+
+    Alerts stay PENDING while no number is set (that is deliberate — see
+    the test above). The dispatcher queued five of them every twenty
+    seconds, so the moment the owner entered their number, days of
+    hour-bucketed technical alerts drained as fifteen WhatsApp messages
+    in forty seconds. To WhatsApp that is a bulk sender, and the number
+    at risk of a block was the owner's own — sent by the bot whose job
+    is to warn them about exactly that.
+    """
+    async with maker() as db:
+        for hour in range(15):
+            await record_alert(
+                db, kind="system", event_key="poll_failed", period_key=f"2026-09-18T{hour:02d}"
+            )
+        await db.commit()
+    await _age(maker, timedelta(hours=2))
+
+    # Three passes — what the old code turned into fifteen messages.
+    for _ in range(3):
+        await AlertDispatcher(maker).dispatch_pending()
+
+    provider = FakeProvider()
+    await OutboxFlusher(maker, provider, dry_run_settings(migrated_db)).flush_once()
+
+    assert len(provider.sent) == 1, f"backlog burst again: {len(provider.sent)} messages"
+    _, text = provider.sent[0]
+    assert "15 оповещений" in text
+    assert "нет связи с WhatsApp" in text
+
+    async with maker() as db:
+        statuses = (await db.execute(select(AlertNotification.status))).scalars().all()
+    assert set(statuses) == {"summarised"}, "the backlog must be closed, not left to retry"
+
+
+async def test_a_fresh_alert_still_arrives_in_full(maker, migrated_db) -> None:
+    """The collapse applies to history only. Something that just broke
+    is news, and it arrives with its own wording."""
+    async with maker() as db:
+        await record_alert(db, kind="system", event_key="yellow_card", period_key=hour_bucket())
+        await db.commit()
+
+    await AlertDispatcher(maker).dispatch_pending()
+    provider = FakeProvider()
+    await OutboxFlusher(maker, provider, dry_run_settings(migrated_db)).flush_once()
+
+    assert len(provider.sent) == 1
+    assert "yellow card" in provider.sent[0][1].lower()
+
+
+async def test_the_hourly_ceiling_holds_and_loses_nothing(maker, migrated_db) -> None:
+    """A live cascade (breaker opens, polling dies, the queue grows) can
+    raise many distinct alerts within one hour. The ceiling caps what
+    reaches the number; the rest waits rather than disappearing."""
+    async with maker() as db:
+        for event in (
+            "poll_failed",
+            "circuit_breaker",
+            "queue",
+            "disk",
+            "not_configured",
+            "send_failed",
+            "instance_state",
+            "quota_exceeded",
+        ):
+            await record_alert(db, kind="system", event_key=event, period_key=hour_bucket())
+        await db.commit()
+
+    # Many passes; the gap between messages is what actually bites, so
+    # the pass count cannot buy extra sends.
+    for _ in range(10):
+        await AlertDispatcher(maker).dispatch_pending()
+
+    async with maker() as db:
+        queued = (await db.execute(select(func.count()).select_from(WaOutbox))).scalar_one()
+        still_pending = (
+            await db.execute(
+                select(func.count())
+                .select_from(AlertNotification)
+                .where(AlertNotification.status == "pending")
+            )
+        ).scalar_one()
+    assert queued <= 6, f"{queued} alert messages in one hour is a burst"
+    assert queued + still_pending == 8, "a throttled alert must wait, not vanish"
+
+
+async def test_alert_text_never_leaks_customer_data() -> None:
     """An alert is about the SYSTEM. It goes to a phone, and it must not
     carry a customer's words or number even when the detail does."""
     text = alert_text("system", "queue", {"depth": 120, "phone": "+77019481555"})

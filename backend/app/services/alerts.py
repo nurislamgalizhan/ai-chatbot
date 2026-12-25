@@ -18,6 +18,17 @@ Four rules, each of them learned the hard way somewhere else:
 4. **The owner's own number never becomes a customer.** Alerts do not
    create chats, and incoming messages from that number are ignored by
    the inbox (see `is_alert_chat`).
+5. **The channel is rate limited, and a backlog is never replayed.**
+   Rules 1 and 2 together built a trap: alerts kept accumulating while
+   no number was set, and the day a number was entered they drained at
+   five messages per twenty seconds. The owner received fifteen
+   WhatsApp messages in forty seconds from their own bot — the exact
+   pattern WhatsApp limits numbers for. So: at most
+   `_MAX_ALERTS_PER_HOUR`, never closer than `_MIN_GAP_BETWEEN_ALERTS`,
+   and anything older than `_FRESHNESS_WINDOW` is folded into one
+   summary message instead of being sent one by one. Held alerts stay
+   PENDING and are visible in «Система» — the ceiling delays, it never
+   silently drops.
 """
 
 from __future__ import annotations
@@ -29,7 +40,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.models import AlertNotification, SystemEvent, WaOutbox, WhatsappInstance
@@ -52,6 +63,31 @@ _SEND_BATCH = 5
 #: today; short enough that a permanently empty setting does not build a
 #: queue of ancient news.
 _UNDELIVERABLE_GRACE = timedelta(days=3)
+
+#: Past this age an alert is history, not news, and it is reported in a
+#: single summary message instead of being replayed as its own WhatsApp
+#: message.
+#:
+#: This window exists because the honest-looking alternative bit hard.
+#: Alerts raised while `alert_phone` was empty stayed PENDING on purpose
+#: (so that filling the number in later would still tell the owner what
+#: had happened), and the dispatcher queues `_SEND_BATCH` of them every
+#: `_ALERT_INTERVAL_SECONDS`. The moment a number was entered, days of
+#: hour-bucketed technical alerts drained at five messages per twenty
+#: seconds — fifteen WhatsApp messages in forty seconds, all to one
+#: number, which is indistinguishable from a bulk sender. The bot was
+#: about to get the owner's number limited by the very mechanism whose
+#: job is to warn them about a `yellowCard`.
+_FRESHNESS_WINDOW = timedelta(minutes=15)
+
+#: Hard ceiling on the owner's channel: never more than this many alert
+#: messages per hour, never two closer together than the gap. Anything
+#: over the ceiling waits as PENDING and is folded into a summary once
+#: it goes stale — nothing is lost, it is only slowed down. This is a
+#: property of the channel, not of any one alert kind: whatever storm a
+#: future caller invents, the number cannot be flooded.
+_MAX_ALERTS_PER_HOUR = 6
+_MIN_GAP_BETWEEN_ALERTS = timedelta(seconds=90)
 
 
 def wa_chat_id_for(phone: str) -> str:
@@ -178,6 +214,68 @@ def _detail_suffix(kind: str, detail: dict[str, Any]) -> str:
     return ""
 
 
+#: Short handles for the summary line. The full sentences in `_TEXTS`
+#: are written to stand alone; fifteen of them in one message would be a
+#: wall of text, so the summary names the SUBJECTS and points at
+#: «Система» for the detail.
+_SHORT_LABELS: dict[str, str] = {
+    "poll_failed": "нет связи с WhatsApp",
+    "instance_misconfigured": "настройки инстанса WhatsApp",
+    "instance_state": "номер не подключён",
+    "provider_incoming_queue": "очередь уведомлений у провайдера",
+    "provider_outgoing_queue": "ответы зависли у провайдера",
+    "quota_exceeded": "лимит тарифа GREEN-API",
+    "yellow_card": "ограничение WhatsApp",
+    "circuit_breaker": "ошибки OpenAI",
+    "disk": "мало места на диске",
+    "queue": "растёт очередь сообщений",
+    "backup_stale": "давно не было резервной копии",
+    "not_configured": "не хватает настройки",
+    "send_failed": "ответ клиенту не отправлен",
+    "test": "проверочное сообщение",
+}
+
+#: How many distinct subjects the summary names before it stops listing.
+_SUMMARY_LABEL_LIMIT = 5
+
+
+def summary_label(kind: str, event_key: str) -> str:
+    if kind.startswith("budget"):
+        return "бюджет ИИ"
+    return _SHORT_LABELS.get(event_key, event_key)
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    """Russian agreement: 1 оповещение, 2 оповещения, 5 оповещений."""
+    tail, hundred = count % 10, count % 100
+    if 11 <= hundred <= 14:  # noqa: PLR2004 - 11..14 always take the «many» form
+        return many
+    if tail == 1:
+        return one
+    if 2 <= tail <= 4:  # noqa: PLR2004 - 2..4 take the «few» form
+        return few
+    return many
+
+
+def summary_text(labels: list[str], total: int) -> str:
+    """One message in place of a backlog.
+
+    Says the count, names the subjects, and states plainly why it is one
+    message — otherwise the owner reads the collapse as alerts going
+    missing and goes looking for a fault that is not there.
+    """
+    unique = list(dict.fromkeys(labels))
+    shown = ", ".join(unique[:_SUMMARY_LABEL_LIMIT])
+    hidden = len(unique) - _SUMMARY_LABEL_LIMIT
+    more = f" и ещё {hidden}" if hidden > 0 else ""
+    noun = _plural(total, "оповещение", "оповещения", "оповещений")
+    return (
+        f"Накопилось {total} {noun} за время, пока их некому было отправить: {shown}{more}. "
+        "Отправляю одним сообщением, а не по одному: WhatsApp ограничивает номера "
+        "за частые однотипные отправки. Подробности — в разделе «Система»."
+    )
+
+
 def _money(value: Any) -> str:  # noqa: ANN401 - JSONB detail values
     try:
         amount = Decimal(str(value))
@@ -240,11 +338,24 @@ def alert_outbound_id(alert_id: int) -> uuid.UUID:
     return uuid.uuid5(_ALERT_NAMESPACE, f"alert:{alert_id}")
 
 
+def summary_outbound_id(last_alert_id: int) -> uuid.UUID:
+    """Deterministic id for a backlog summary, keyed by the newest alert
+    it covers: a crash between the enqueue and the status update cannot
+    produce a second summary message."""
+    return uuid.uuid5(_ALERT_NAMESPACE, f"alert-summary:{last_alert_id}")
+
+
 @dataclass(slots=True)
 class AlertDeliveryResult:
     queued: int = 0
     settled: int = 0
     skipped: int = 0
+    #: Alerts folded into one summary message instead of being sent
+    #: individually.
+    summarised: int = 0
+    #: True when the hourly ceiling or the minimum gap held messages
+    #: back this pass. They stay PENDING and go out later.
+    throttled: bool = False
 
 
 class AlertDispatcher:
@@ -315,7 +426,23 @@ class AlertDispatcher:
                 return result
 
             chat_id = wa_chat_id_for(phone)
-            for row in pending:
+            allowance = await self._allowance(db, now)
+            if allowance <= 0:
+                # The ceiling is doing its job. Everything stays PENDING:
+                # a held alert is late, a burst is a limited number.
+                result.throttled = True
+                result.settled = await self._settle_queued(db)
+                await db.commit()
+                return result
+
+            # History first, and as ONE message: the backlog is the case
+            # that produced a burst, so it must never be replayed.
+            summarised, spent = await self._summarise_backlog(db, instance, chat_id, now)
+            result.summarised = summarised
+            allowance -= spent
+
+            fresh = [row for row in pending if row.created_at >= now - _FRESHNESS_WINDOW]
+            for row in fresh[:allowance]:
                 outbound_id = alert_outbound_id(row.id)
                 await enqueue_text(
                     db,
@@ -330,9 +457,82 @@ class AlertDispatcher:
                 row.outbound_message_id = outbound_id
                 row.attempts = row.attempts + 1
                 result.queued += 1
+            result.throttled = len(fresh) > allowance
             result.settled = await self._settle_queued(db)
             await db.commit()
         return result
+
+    async def _allowance(self, db: AsyncSession, now: datetime) -> int:
+        """How many alert messages may go out right now.
+
+        Counted from `wa_outbox`, which is the wire itself — not from a
+        variable in this process and not from the alert rows, so a
+        restart, a second worker and a hand-queued message all count
+        the same.
+        """
+        used, last_at = (
+            await db.execute(
+                select(func.count(), func.max(WaOutbox.created_at)).where(
+                    WaOutbox.purpose == ALERT_PURPOSE,
+                    WaOutbox.created_at >= now - timedelta(hours=1),
+                )
+            )
+        ).one()
+        if last_at is not None:
+            if last_at.tzinfo is None:
+                last_at = last_at.replace(tzinfo=UTC)
+            if now - last_at < _MIN_GAP_BETWEEN_ALERTS:
+                return 0
+        return max(0, _MAX_ALERTS_PER_HOUR - int(used or 0))
+
+    async def _summarise_backlog(
+        self, db: AsyncSession, instance: int, chat_id: str, now: datetime
+    ) -> tuple[int, int]:
+        """Collapse stale pending alerts into one message.
+
+        Returns (how many alerts were covered, how many messages that
+        cost) — the second number is 0 or 1 and is subtracted from the
+        pass's allowance like any other send.
+        """
+        rows = (
+            await db.execute(
+                select(
+                    AlertNotification.id,
+                    AlertNotification.kind,
+                    AlertNotification.event_key,
+                )
+                .where(
+                    AlertNotification.status == "pending",
+                    AlertNotification.created_at < now - _FRESHNESS_WINDOW,
+                )
+                .order_by(AlertNotification.id)
+            )
+        ).all()
+        if not rows:
+            return 0, 0
+        outbound_id = summary_outbound_id(rows[-1].id)
+        await enqueue_text(
+            db,
+            instance,
+            chat_id,
+            summary_text([summary_label(r.kind, r.event_key) for r in rows], len(rows)),
+            outbound_id,
+            f"alert-summary:{rows[-1].id}",
+            purpose=ALERT_PURPOSE,
+        )
+        await db.execute(
+            update(AlertNotification)
+            .where(AlertNotification.id.in_([r.id for r in rows]))
+            .values(
+                status="summarised",
+                outbound_message_id=outbound_id,
+                next_attempt_at=None,
+                last_error=None,
+            )
+            .execution_options(synchronize_session=False),
+        )
+        logger.info("alert_backlog_summarised", covered=len(rows))
+        return len(rows), 1
 
     async def _settle_queued(self, db: AsyncSession) -> int:
         """Copy terminal transport states onto the alerts themselves."""

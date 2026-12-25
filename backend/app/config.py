@@ -82,7 +82,36 @@ class Settings(BaseSettings):
     # and Redis, so this allowlist (plus https-only and no redirects) is
     # what keeps it from becoming an SSRF primitive. Comma-separated
     # suffixes; empty disables the check (never do that in prod).
-    media_download_hosts: str = "green-api.com,greenapi.com"
+    #
+    # GREEN-API does not serve media from its own domain. Observed on a
+    # live instance: voice notes come from OBJECT STORAGE —
+    # `do-media-7107.fra1.digitaloceanspaces.com`. Their documentation
+    # shows Yandex storage instead, so a list built from the docs still
+    # refused every voice note, and the refusal happens before a byte is
+    # fetched: the customer got «не удалось скачать файл» and a manager
+    # got the dialog.
+    #
+    # `digitaloceanspaces.com` is therefore allowed as a SUFFIX, not as
+    # the one bucket we happened to see. Both the bucket number and the
+    # region are the provider's to change without telling us, and this
+    # failure is silent — every process healthy, nothing in the panel
+    # but a handoff. The narrower entry buys little: the wall that keeps
+    # the worker off PostgreSQL, Redis and the metadata endpoint is the
+    # resolved-address check, not this list, and a size cap bounds what
+    # any allowed host can hand back. Another tenant's PUBLIC bucket is
+    # a public file, not our network.
+    #
+    # The Yandex host stays as an EXACT entry: it is what the docs show,
+    # so some instances may still use it, and one exact host costs
+    # nothing. As a suffix it would open every Yandex customer's bucket.
+    #
+    # It shipped broken because every test used an INVENTED url
+    # (media.green-api.com) that happens to satisfy any of these lists;
+    # see tests/unit/test_download_guard.py for the real ones.
+    media_download_hosts: str = (
+        "green-api.com,greenapi.com,greenapi.net,"
+        "digitaloceanspaces.com,sw-media.storage.yandexcloud.net"
+    )
 
     retry_max_attempts: int = 3
     outbox_flush_interval_seconds: float = 1.0

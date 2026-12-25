@@ -932,3 +932,42 @@ async def test_refusal_reaches_the_customer_before_the_chat_is_released(
     assert seen_state == [MediaJobState.PROCESSING]
     assert (await get_job(maker, message_id)).state is MediaJobState.REFUSED
     assert len(await get_replies(maker, chat_id)) == 1
+
+
+async def test_a_paid_refusal_is_never_reported_as_free(media_env) -> None:
+    """What the owner actually saw, end to end.
+
+    Every voice note failed to download (the host allowlist refused the
+    provider's storage domain), the customer got «файл передан
+    менеджеру» — and the «почему так» block said «модель не вызывалась,
+    расходов нет» about a sentence the model had just been paid to
+    write. Since 2026-09-11 there are no canned templates: that
+    receipt IS a paid call.
+
+    The cost was in «Расходы» all along; only the per-message card lied,
+    because nothing links a service reply's `ai_calls` row to its
+    message. The correlation does.
+    """
+    from app.api.chats import _call_by_correlation
+
+    maker = media_env["maker"]
+    chat_id = await make_chat(maker, media_env["instance_pk"])
+    await add_media_message(maker, chat_id)
+    # Precisely what the allowlist raises: refused, never retried.
+    media_env["download"].error = ProviderError(
+        "download_rejected:host", status_code=None, retryable=False
+    )
+
+    await media_env["processor"].run_once()
+
+    replies = await get_replies(maker, chat_id)
+    assert len(replies) == 1, "клиент должен получить квитанцию, а не тишину"
+
+    async with maker() as db:
+        call = (await db.execute(select(AiCall).where(AiCall.chat_id == chat_id))).scalar_one()
+        assert call.cost_usd > 0, "квитанцию писала модель — это платный вызов"
+        assert call.message_id is None, "и поэтому панель его не находила"
+        found = await _call_by_correlation(db, chat_id, replies[0].id)
+
+    assert found is not None, "панель снова объявит платный ответ бесплатным"
+    assert found.id == call.id

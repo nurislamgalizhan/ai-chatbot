@@ -115,8 +115,9 @@ function WhySoBlock({ chatId, messageId }: { chatId: number; messageId: number }
   if (!detail.data.found || !detail.data.call) {
     return (
       <div className="why-so muted">
-        Нет данных вызова: ответ дан из FAQ, кэша или шаблона — модель не
-        вызывалась, расходов нет.
+        Данных вызова нет. Обычно это бесплатный ответ — из частых вопросов
+        или из повтора. Общий расход всегда виден в разделе «Расходы»: он
+        считается по факту оплаты, а не по этой карточке.
       </div>
     );
   }
